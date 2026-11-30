@@ -70,6 +70,18 @@ enum InkFrameColorMode {
   final int passCount;
 }
 
+/// E-Ink refresh speed (base OTP pass). Measured on glass: standard 28.6 s, fast 19.3 s
+/// (colours within camera noise of standard), turbo 14.6 s (slightly lighter greens/blues).
+enum InkFrameSpeed {
+  standard('standard', '标准 29s'),
+  fast('fast', '快速 19s'),
+  turbo('turbo', '极速 15s');
+
+  const InkFrameSpeed(this.code, this.label);
+  final String code;
+  final String label;
+}
+
 enum InkFrameDenoiseLevel {
   off('off', '关闭'),
   balanced('balanced', '平衡'),
@@ -100,6 +112,7 @@ class InkFrameRenderOptions {
     this.lightProfile = InkFrameLightProfile.daylight,
     this.border = InkFrameBorderStyle.none,
     this.antiSpeckle = true,
+    this.speed = InkFrameSpeed.fast,
   });
 
   final InkFrameColorMode colorMode;
@@ -121,6 +134,14 @@ class InkFrameRenderOptions {
   final InkFrameLightProfile lightProfile;
   final InkFrameBorderStyle border;
   final bool antiSpeckle;
+  final InkFrameSpeed speed;
+
+  /// Turbo shifts the base inks slightly (calibrated for 6-colour only); the extended
+  /// 30/54/102-colour tables were measured at standard/fast, so they fall back to fast.
+  InkFrameSpeed get effectiveSpeed =>
+      (speed == InkFrameSpeed.turbo && colorMode != InkFrameColorMode.otp6)
+          ? InkFrameSpeed.fast
+          : speed;
 
   bool get hasManualTweaks =>
       exposure.abs() > 0.01 ||
@@ -151,6 +172,7 @@ class InkFrameRenderOptions {
     InkFrameLightProfile? lightProfile,
     InkFrameBorderStyle? border,
     bool? antiSpeckle,
+    InkFrameSpeed? speed,
   }) {
     return InkFrameRenderOptions(
       colorMode: colorMode ?? this.colorMode,
@@ -171,6 +193,7 @@ class InkFrameRenderOptions {
       lightProfile: lightProfile ?? this.lightProfile,
       border: border ?? this.border,
       antiSpeckle: antiSpeckle ?? this.antiSpeckle,
+      speed: speed ?? this.speed,
     );
   }
 }
@@ -184,6 +207,7 @@ class InkFrameRenderedFrame {
     required this.logicalHeight,
     required this.elapsedMs,
     required this.colorMode,
+    this.speed = InkFrameSpeed.fast,
   });
 
   final Uint8List previewPng;
@@ -194,6 +218,7 @@ class InkFrameRenderedFrame {
   final int logicalHeight;
   final int elapsedMs;
   final InkFrameColorMode colorMode;
+  final InkFrameSpeed speed;
 }
 
 /// InkFrame Color Engine wrapper — delegates proprietary color calibration,
@@ -378,6 +403,7 @@ class InkFramePipeline {
       logicalHeight: h,
       elapsedMs: sw.elapsedMilliseconds,
       colorMode: options.colorMode,
+      speed: options.effectiveSpeed,
     );
   }
 }

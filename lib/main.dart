@@ -494,6 +494,26 @@ class _PhotoTransferTabState extends State<PhotoTransferTab> {
             const SizedBox(height: 10),
             Row(
               children: [
+                const Text('刷新速度', style: TextStyle(fontWeight: FontWeight.w500)),
+                const Spacer(),
+                SegmentedButton<InkFrameSpeed>(
+                  showSelectedIcon: false,
+                  segments: InkFrameSpeed.values
+                      .map((d) => ButtonSegment(
+                          value: d,
+                          enabled: d != InkFrameSpeed.turbo ||
+                              _options.colorMode == InkFrameColorMode.otp6,
+                          label: Text(d.label)))
+                      .toList(),
+                  selected: {_options.effectiveSpeed},
+                  onSelectionChanged: (s) =>
+                      _updateOptions(_options.copyWith(speed: s.first)),
+                ),
+              ],
+            ),
+            const Divider(height: 16),
+            Row(
+              children: [
                 const Text('灰阶降噪', style: TextStyle(fontWeight: FontWeight.w500)),
                 const Spacer(),
                 SegmentedButton<InkFrameDenoiseLevel>(
@@ -727,7 +747,10 @@ class _PhotoTransferTabState extends State<PhotoTransferTab> {
             Expanded(
               child: FilledButton.icon(
                 onPressed:
-                    canSend ? () => ble.sendPasses(_rendered!.passes) : null,
+                    canSend
+                        ? () => ble.sendPasses(_rendered!.passes,
+                            speed: _rendered!.speed.index)
+                        : null,
                 icon: const Icon(Icons.bolt),
                 label: Padding(
                   padding: const EdgeInsets.symmetric(vertical: 12),

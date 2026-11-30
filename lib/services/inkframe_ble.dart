@@ -20,6 +20,7 @@ class InkFrameStatus {
     required this.otaMax,
     required this.lut54,
     required this.lut102,
+    required this.speed,
     required this.authV,
     required this.encOta,
     required this.w,
@@ -48,6 +49,7 @@ class InkFrameStatus {
         otaMax: (j['ota_max'] as num?)?.toInt() ?? 1900544,
         lut54: j['lut54'] == true,
         lut102: j['lut102'] == true,
+        speed: j['speed'] == true,
         authV: (j['auth_v'] as num?)?.toInt() ?? 0,
         encOta: j['enc_ota'] == true,
         w: (j['w'] as num?)?.toInt() ?? 480,
@@ -70,7 +72,7 @@ class InkFrameStatus {
 
   final String fw, ver, slot, chg, rtc, wifi, ip, ssid;
   final int otaMax, authV, w, h, frame, rot, mtu, soc, vbat;
-  final bool ota, lut54, lut102, encOta, rle, busy, vbus, tf;
+  final bool ota, lut54, lut102, speed, encOta, rle, busy, vbus, tf;
 }
 
 enum BleConnPhase { idle, scanning, connecting, ready, disconnected }
@@ -617,7 +619,8 @@ class InkFrameBleClient extends ChangeNotifier {
   Future<void> sendFrame(Uint8List frameBytes) => sendPasses([frameBytes]);
 
   /// Sends 1 pass (6-color OTP6), 2 passes (30-color), 3 passes (54-color), or 4 passes (102-color).
-  Future<void> sendPasses(List<Uint8List> passes) async {
+  /// `speed`: 0=standard(28.6s) 1=fast(19.3s) 2=turbo(14.6s), applied by the firmware on the base pass.
+  Future<void> sendPasses(List<Uint8List> passes, {int speed = 1}) async {
     if (!isConnected || _ctrlChar == null || _dataChar == null) {
       transferPhase = BleTransferPhase.failed;
       transferDetail = '请先连接蓝牙设备';
@@ -684,6 +687,9 @@ class InkFrameBleClient extends ChangeNotifier {
           'bytes': frameBytes.length,
           'fnv': fnv,
         };
+        if (passIdx == 0 && status?.speed == true) {
+          beginCmd['speed'] = speed.clamp(0, 2);
+        }
         if (status?.rle == true) {
           final comp = InkFramePipeline.rleEncode(frameBytes);
           if (comp.length < frameBytes.length - 2048) {
