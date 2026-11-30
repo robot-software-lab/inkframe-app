@@ -1459,11 +1459,11 @@ class _AlbumTabState extends State<AlbumTab> {
     });
     try {
       final bytes = await x.readAsBytes();
-      final res = await InkFramePipeline.render(
+      final res = await InkFramePipeline.renderAsync(
         bytes,
         const InkFrameRenderOptions(
           colorMode: InkFrameColorMode.otp6,
-          tonePreset: InkFrameTonePreset.portrait,
+          preset: InkFrameTonePreset.portrait,
         ),
       );
       await _api.saveAndDisplay(
