@@ -492,6 +492,17 @@ class _PhotoTransferTabState extends State<PhotoTransferTab> {
               ],
             ),
             const SizedBox(height: 10),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('快速黑白刷新（实验）',
+                  style: TextStyle(fontWeight: FontWeight.w500)),
+              subtitle: const Text('约 3 秒、仅黑白；首次先做一次完整黑白刷新，之后每次约 3 秒；多次后建议完整刷新一次'),
+              value: _options.fastMono,
+              onChanged: (ble.status?.fmCapable ?? false)
+                  ? (v) => _updateOptions(_options.copyWith(fastMono: v))
+                  : null,
+            ),
+            const Divider(height: 16),
             Row(
               children: [
                 const Text('刷新速度', style: TextStyle(fontWeight: FontWeight.w500)),
@@ -748,8 +759,19 @@ class _PhotoTransferTabState extends State<PhotoTransferTab> {
               child: FilledButton.icon(
                 onPressed:
                     canSend
-                        ? () => ble.sendPasses(_rendered!.passes,
-                            speed: _rendered!.speed.index)
+                        ? () {
+                            final r = _rendered!;
+                            if (r.fastMono) {
+                              final ready = ble.status?.fastMono ?? false;
+                              // Glass not pure B/W yet -> one normal (fast-PLL) B/W refresh first.
+                              return ble.sendPasses(
+                                  ready ? r.passes : [r.monoFullPass!],
+                                  speed: r.speed.index,
+                                  fastMono: ready);
+                            }
+                            return ble.sendPasses(r.passes,
+                                speed: r.speed.index);
+                          }
                         : null,
                 icon: const Icon(Icons.bolt),
                 label: Padding(

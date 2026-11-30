@@ -113,6 +113,7 @@ class InkFrameRenderOptions {
     this.border = InkFrameBorderStyle.none,
     this.antiSpeckle = true,
     this.speed = InkFrameSpeed.fast,
+    this.fastMono = false,
   });
 
   final InkFrameColorMode colorMode;
@@ -135,6 +136,9 @@ class InkFrameRenderOptions {
   final InkFrameBorderStyle border;
   final bool antiSpeckle;
   final InkFrameSpeed speed;
+
+  /// Experimental ~3 s black/white partial update (device waveform pass 4).
+  final bool fastMono;
 
   /// Turbo shifts the base inks slightly (calibrated for 6-colour only); the extended
   /// 30/54/102-colour tables were measured at standard/fast, so they fall back to fast.
@@ -173,6 +177,7 @@ class InkFrameRenderOptions {
     InkFrameBorderStyle? border,
     bool? antiSpeckle,
     InkFrameSpeed? speed,
+    bool? fastMono,
   }) {
     return InkFrameRenderOptions(
       colorMode: colorMode ?? this.colorMode,
@@ -194,6 +199,7 @@ class InkFrameRenderOptions {
       border: border ?? this.border,
       antiSpeckle: antiSpeckle ?? this.antiSpeckle,
       speed: speed ?? this.speed,
+      fastMono: fastMono ?? this.fastMono,
     );
   }
 }
@@ -208,6 +214,8 @@ class InkFrameRenderedFrame {
     required this.elapsedMs,
     required this.colorMode,
     this.speed = InkFrameSpeed.fast,
+    this.fastMono = false,
+    this.monoFullPass,
   });
 
   final Uint8List previewPng;
@@ -219,6 +227,11 @@ class InkFrameRenderedFrame {
   final int elapsedMs;
   final InkFrameColorMode colorMode;
   final InkFrameSpeed speed;
+  final bool fastMono;
+
+  /// Same B/W picture as a normal OTP base plane (0=black, 1=white): used for the first,
+  /// full refresh when the glass does not yet hold a pure black/white image.
+  final Uint8List? monoFullPass;
 }
 
 /// InkFrame Color Engine wrapper — delegates proprietary color calibration,
@@ -266,6 +279,161 @@ class InkFramePipeline {
       }
     }
     return out.toBytes();
+  }
+
+
+  /// Physical column-major plane packer (2 vertical pixels / byte), same layout as the firmware expects.
+  static Uint8List _packPlane(Uint8List ids, int rot) {
+    const pw = physicalWidth;
+    const ph = physicalHeight;
+    int srcIndex(int x, int y) {
+      switch (rot) {
+        case 90:
+          return (pw - 1 - x) * ph + y;
+        case 270:
+          return x * ph + (ph - 1 - y);
+        case 180:
+          return (ph - 1 - y) * pw + (pw - 1 - x);
+        default:
+          return y * pw + x;
+      }
+    }
+
+    final out = Uint8List(frameByteCount);
+    int idx = 0;
+    for (int x = pw - 1; x >= 0; x--) {
+      for (int y = 0; y < ph; y += 2) {
+        final a = ids[srcIndex(x, y)] & 0x0F;
+        final b = ids[srcIndex(x, y + 1)] & 0x0F;
+        out[idx++] = (a << 4) | b;
+      }
+    }
+    return out;
+  }
+
+  /// Fast B/W partial-update plane: nibble 1 = drive to white, nibble 2 = drive to dark.
+  /// Serpentine Floyd-Steinberg in linear light between the two measured levels
+  /// (white 1.0, dark ~0.05); everything outside the photo is white.
+  static InkFrameRenderedFrame _renderFastMono({
+    required img.Image canvas,
+    required int w,
+    required int h,
+    required int rot,
+    required int photoX0,
+    required int photoY0,
+    required int photoX1,
+    required int photoY1,
+    required Stopwatch sw,
+  }) {
+    const darkLevel = 0.05;
+    final lin = Float64List(256);
+    for (int i = 0; i < 256; i++) {
+      final v = i / 255.0;
+      lin[i] = v <= 0.04045 ? v / 12.92 : math.pow((v + 0.055) / 1.055, 2.4).toDouble();
+    }
+    final count = w * h;
+    final lum = Float64List(count);
+    final hist = Uint32List(256);
+    int inPhoto = 0;
+    for (int y = 0; y < h; y++) {
+      final inY = y >= photoY0 && y < photoY1;
+      for (int x = 0; x < w; x++) {
+        final px = canvas.getPixel(x, y);
+        final l = 0.2126 * lin[px.r.toInt().clamp(0, 255)] +
+            0.7152 * lin[px.g.toInt().clamp(0, 255)] +
+            0.0722 * lin[px.b.toInt().clamp(0, 255)];
+        lum[y * w + x] = l;
+        if (inY && x >= photoX0 && x < photoX1) {
+          hist[(l * 255).round().clamp(0, 255)]++;
+          inPhoto++;
+        }
+      }
+    }
+    double lo = 0.0, hi = 1.0;
+    if (inPhoto > 0) {
+      int acc = 0;
+      for (int i = 0; i < 256; i++) {
+        acc += hist[i];
+        if (acc >= inPhoto * 0.02) {
+          lo = i / 255.0;
+          break;
+        }
+      }
+      acc = 0;
+      for (int i = 0; i < 256; i++) {
+        acc += hist[i];
+        if (acc >= inPhoto * 0.98) {
+          hi = i / 255.0;
+          break;
+        }
+      }
+      if (hi - lo < 0.25) {
+        lo = math.max(0.0, lo - 0.1);
+        hi = math.min(1.0, hi + 0.1);
+      }
+    }
+    final span = math.max(0.05, hi - lo);
+    final ids = Uint8List(count);
+    final err = Float64List((w + 2) * 2);
+    for (int y = 0; y < h; y++) {
+      final inY = y >= photoY0 && y < photoY1;
+      final cur = (y & 1) * (w + 2);
+      final nxt = ((y + 1) & 1) * (w + 2);
+      for (int k = 0; k < w + 2; k++) {
+        err[nxt + k] = 0.0;
+      }
+      final dir = (y & 1) == 0 ? 1 : -1;
+      for (int step = 0; step < w; step++) {
+        final x = dir == 1 ? step : w - 1 - step;
+        final i = y * w + x;
+        if (!(inY && x >= photoX0 && x < photoX1)) {
+          ids[i] = 1;
+          continue;
+        }
+        final t = ((lum[i] - lo) / span).clamp(0.0, 1.0);
+        final v = t + err[cur + x + 1];
+        final white = v >= (1.0 + darkLevel) / 2.0;
+        ids[i] = white ? 1 : 2;
+        final e = (v - (white ? 1.0 : darkLevel)).clamp(-0.9, 0.9);
+        err[cur + x + 1 + dir] += e * 7 / 16;
+        err[nxt + x + 1 - dir] += e * 3 / 16;
+        err[nxt + x + 1] += e * 5 / 16;
+        err[nxt + x + 1 + dir] += e * 1 / 16;
+      }
+    }
+
+    final prev = Uint8List(count * 4);
+    for (int i = 0; i < count; i++) {
+      final white = ids[i] == 1;
+      prev[i * 4] = white ? 238 : 36;
+      prev[i * 4 + 1] = white ? 240 : 42;
+      prev[i * 4 + 2] = white ? 236 : 66;
+      prev[i * 4 + 3] = 255;
+    }
+    final plane = _packPlane(ids, rot);
+    final idsOtp = Uint8List(count);
+    for (int i = 0; i < count; i++) {
+      idsOtp[i] = ids[i] == 2 ? 0 : 1;
+    }
+    final fullPlane = _packPlane(idsOtp, rot);
+    final previewImg = img.Image.fromBytes(
+      width: w,
+      height: h,
+      bytes: prev.buffer,
+      numChannels: 4,
+    );
+    return InkFrameRenderedFrame(
+      previewPng: Uint8List.fromList(img.encodePng(previewImg)),
+      passes: [plane],
+      fnvHex: fnv1aHex(plane),
+      logicalWidth: w,
+      logicalHeight: h,
+      elapsedMs: sw.elapsedMilliseconds,
+      colorMode: InkFrameColorMode.otp6,
+      speed: InkFrameSpeed.fast,
+      fastMono: true,
+      monoFullPass: fullPlane,
+    );
   }
 
   static Future<InkFrameRenderedFrame> renderAsync(
@@ -358,6 +526,20 @@ class InkFramePipeline {
     final canvas = img.Image(width: w, height: h, numChannels: 4);
     img.fill(canvas, color: img.ColorRgba8(0xed, 0xf4, 0xee, 255));
     img.compositeImage(canvas, innerCanvas, dstX: padX, dstY: padTop);
+
+    if (options.fastMono) {
+      return _renderFastMono(
+        canvas: canvas,
+        w: w,
+        h: h,
+        rot: rot,
+        photoX0: photoX0,
+        photoY0: photoY0,
+        photoX1: photoX1,
+        photoY1: photoY1,
+        sw: sw,
+      );
+    }
 
     final rgbaIn = canvas.getBytes(order: img.ChannelOrder.rgba);
     final nativeRes = InkFrameCoreFfi.renderFrame(

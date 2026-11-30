@@ -21,6 +21,8 @@ class InkFrameStatus {
     required this.lut54,
     required this.lut102,
     required this.speed,
+    required this.fmCapable,
+    required this.fastMono,
     required this.authV,
     required this.encOta,
     required this.w,
@@ -50,6 +52,8 @@ class InkFrameStatus {
         lut54: j['lut54'] == true,
         lut102: j['lut102'] == true,
         speed: j['speed'] == true,
+        fmCapable: j['fmv'] == true,
+        fastMono: j['fm'] == true,
         authV: (j['auth_v'] as num?)?.toInt() ?? 0,
         encOta: j['enc_ota'] == true,
         w: (j['w'] as num?)?.toInt() ?? 480,
@@ -72,7 +76,8 @@ class InkFrameStatus {
 
   final String fw, ver, slot, chg, rtc, wifi, ip, ssid;
   final int otaMax, authV, w, h, frame, rot, mtu, soc, vbat;
-  final bool ota, lut54, lut102, speed, encOta, rle, busy, vbus, tf;
+  /// fmCapable: firmware has the fast B/W waveform; fastMono: glass currently holds a pure B/W image (safe to use it).
+  final bool ota, lut54, lut102, speed, fmCapable, fastMono, encOta, rle, busy, vbus, tf;
 }
 
 enum BleConnPhase { idle, scanning, connecting, ready, disconnected }
@@ -620,7 +625,8 @@ class InkFrameBleClient extends ChangeNotifier {
 
   /// Sends 1 pass (6-color OTP6), 2 passes (30-color), 3 passes (54-color), or 4 passes (102-color).
   /// `speed`: 0=standard(28.6s) 1=fast(19.3s) 2=turbo(14.6s), applied by the firmware on the base pass.
-  Future<void> sendPasses(List<Uint8List> passes, {int speed = 1}) async {
+  Future<void> sendPasses(List<Uint8List> passes,
+      {int speed = 1, bool fastMono = false}) async {
     if (!isConnected || _ctrlChar == null || _dataChar == null) {
       transferPhase = BleTransferPhase.failed;
       transferDetail = '请先连接蓝牙设备';
@@ -683,11 +689,11 @@ class InkFrameBleClient extends ChangeNotifier {
         Uint8List wireBytes = frameBytes;
         final beginCmd = <String, dynamic>{
           'cmd': 'begin',
-          'pass': passIdx,
+          'pass': fastMono ? 4 : passIdx,
           'bytes': frameBytes.length,
           'fnv': fnv,
         };
-        if (passIdx == 0 && status?.speed == true) {
+        if (!fastMono && passIdx == 0 && status?.speed == true) {
           beginCmd['speed'] = speed.clamp(0, 2);
         }
         if (status?.rle == true) {
@@ -699,7 +705,8 @@ class InkFrameBleClient extends ChangeNotifier {
             _log('${passTag}RLE 压缩：${frameBytes.length}B → ${comp.length}B (${(100.0 * comp.length / frameBytes.length).toStringAsFixed(1)}%)');
           }
         }
-        if (passIdx >= 1 &&
+        if (!fastMono &&
+            passIdx >= 1 &&
             supportsAuth &&
             hardwareVerified &&
             _authNonce != null &&
