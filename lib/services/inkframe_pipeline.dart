@@ -92,11 +92,11 @@ class InkFrameRenderOptions {
     this.exposure = 0.0,
     this.contrast = 0.0,
     this.saturation = 1.0,
-    this.sharpness = 0.45,
+    this.sharpness = 0.30,
     this.warmth = 0.0,
-    this.dotGain = 0.45,
-    this.shadows = 0.20,
-    this.localContrast = 0.25,
+    this.dotGain = 0.30,
+    this.shadows = 0.15,
+    this.localContrast = 0.15,
     this.lightProfile = InkFrameLightProfile.daylight,
     this.border = InkFrameBorderStyle.none,
     this.antiSpeckle = true,
@@ -126,11 +126,11 @@ class InkFrameRenderOptions {
       exposure.abs() > 0.01 ||
       contrast.abs() > 0.01 ||
       (saturation - 1.0).abs() > 0.01 ||
-      (sharpness - 0.45).abs() > 0.01 ||
+      (sharpness - 0.30).abs() > 0.01 ||
       warmth.abs() > 0.01 ||
-      (dotGain - 0.45).abs() > 0.01 ||
-      (shadows - 0.20).abs() > 0.01 ||
-      (localContrast - 0.25).abs() > 0.01;
+      (dotGain - 0.30).abs() > 0.01 ||
+      (shadows - 0.15).abs() > 0.01 ||
+      (localContrast - 0.15).abs() > 0.01;
 
   InkFrameRenderOptions copyWith({
     InkFrameColorMode? colorMode,
