@@ -30,7 +30,18 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-          cache: 'gradle'
+
+      - name: Cache Gradle, Pub & Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.pub-cache
+            native_core/target
+          key: android-v1-${{ hashFiles('pubspec.yaml', 'native_core/Cargo.toml', 'native_core/src/**') }}
+          restore-keys: |
+            android-v1-
 
       - name: Setup Rust & Android targets
         run: |
@@ -128,6 +139,17 @@ jobs:
         with:
           channel: stable
           cache: true
+
+      - name: Cache Pub, CocoaPods & Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.pub-cache
+            ~/Library/Caches/CocoaPods
+            native_core/target
+          key: ios-v1-${{ hashFiles('pubspec.yaml', 'native_core/Cargo.toml', 'native_core/src/**') }}
+          restore-keys: |
+            ios-v1-
 
       - name: Bootstrap iOS platform & permissions
         run: python3 tool/setup_platforms.py ios
