@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'services/inkframe_ble.dart';
+import 'services/inkframe_album_http.dart';
 import 'services/inkframe_pipeline.dart';
 import 'services/release_service.dart';
 
@@ -70,6 +71,7 @@ class _HomeShellState extends State<HomeShell> {
             index: _tabIndex,
             children: [
               PhotoTransferTab(ble: _ble),
+              AlbumTab(ble: _ble),
               DeviceControlTab(ble: _ble),
             ],
           ),
@@ -81,6 +83,11 @@ class _HomeShellState extends State<HomeShell> {
                 icon: Icon(Icons.photo_library_outlined),
                 selectedIcon: Icon(Icons.photo_library),
                 label: '传图',
+              ),
+              NavigationDestination(
+                icon: Icon(Icons.collections_bookmark_outlined),
+                selectedIcon: Icon(Icons.collections_bookmark),
+                label: '相册',
               ),
               NavigationDestination(
                 icon: Icon(Icons.developer_board_outlined),
@@ -1394,4 +1401,222 @@ class _DeviceControlTabState extends State<DeviceControlTab> {
         title: Text(k),
         trailing: Text(v, style: const TextStyle(fontWeight: FontWeight.w500)),
       );
+}
+
+
+// MARK: - Tab 2: Device Photo Album Manager (Wi-Fi HTTP + BOOT Button Quick-Switch)
+
+class AlbumTab extends StatefulWidget {
+  const AlbumTab({super.key, required this.ble});
+  final InkFrameBleClient ble;
+
+  @override
+  State<AlbumTab> createState() => _AlbumTabState();
+}
+
+class _AlbumTabState extends State<AlbumTab> {
+  final _hostCtrl = TextEditingController(text: '192.168.5.241');
+  AlbumSnapshot? _snap;
+  bool _loading = false;
+  String? _statusMsg;
+
+  InkFrameAlbumHttp get _api => InkFrameAlbumHttp(_hostCtrl.text.trim());
+
+  @override
+  void initState() {
+    super.initState();
+    _refresh();
+  }
+
+  @override
+  void dispose() {
+    _hostCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _refresh() async {
+    setState(() {
+      _loading = true;
+      _statusMsg = null;
+    });
+    try {
+      final snap = await _api.list();
+      if (mounted) setState(() => _snap = snap);
+    } catch (e) {
+      if (mounted) setState(() => _statusMsg = '连接设备失败：$e');
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _addPhoto() async {
+    final picker = ImagePicker();
+    final x = await picker.pickImage(source: ImageSource.gallery);
+    if (x == null) return;
+    setState(() {
+      _loading = true;
+      _statusMsg = '正在渲染照片（6色快速存入，支持按键1秒预览）...';
+    });
+    try {
+      final bytes = await x.readAsBytes();
+      final res = await InkFramePipeline.render(
+        bytes,
+        const InkFrameRenderOptions(
+          colorMode: InkFrameColorMode.otp6,
+          tonePreset: InkFrameTonePreset.portrait,
+        ),
+      );
+      await _api.saveAndDisplay(
+        name: x.name.split('.').first,
+        passes: res.passes,
+        speed: 1,
+        onProgress: (m) {
+          if (mounted) setState(() => _statusMsg = m);
+        },
+      );
+      await _refresh();
+    } catch (e) {
+      if (mounted) setState(() => _statusMsg = '写入失败：$e');
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _show(AlbumItem it, {bool preview = false}) async {
+    setState(() {
+      _loading = true;
+      _statusMsg = preview ? '正在 1s 黑白预览「${it.name}」...' : '正在全彩刷新「${it.name}」...';
+    });
+    try {
+      await _api.show(it.id, preview: preview);
+      await _refresh();
+    } catch (e) {
+      if (mounted) setState(() => _statusMsg = '切图失败：$e');
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _delete(AlbumItem it) async {
+    setState(() => _loading = true);
+    try {
+      await _api.delete(it.id);
+      await _refresh();
+    } catch (e) {
+      if (mounted) setState(() => _statusMsg = '删除失败：$e');
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final snap = _snap;
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('设备相册'),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.refresh),
+            onPressed: _loading ? null : _refresh,
+          ),
+          FilledButton.icon(
+            onPressed: _loading ? null : _addPhoto,
+            icon: const Icon(Icons.add_photo_alternate_outlined, size: 18),
+            label: const Text('存入'),
+          ),
+          const SizedBox(width: 12),
+        ],
+      ),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _hostCtrl,
+                  decoration: const InputDecoration(
+                    labelText: '设备 IP（同一 Wi-Fi）',
+                    isDense: true,
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton(
+                onPressed: _loading ? null : _refresh,
+                child: const Text('刷新'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          if (snap != null)
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '已存 ${snap.items.length} 张 · 已用 ${snap.usedKb} KB / ${snap.totalKb} KB',
+                      style: const TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 6),
+                    LinearProgressIndicator(
+                      value: snap.totalKb > 0 ? (snap.usedKb / snap.totalKb).clamp(0.0, 1.0) : 0,
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      '短按机身 BOOT 键可 1.5s 黑白预览切图，停手 3 秒自动全彩刷新',
+                      style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          if (_statusMsg != null) ...[
+            const SizedBox(height: 8),
+            Text(_statusMsg!, style: TextStyle(color: cs.primary, fontSize: 13)),
+          ],
+          const SizedBox(height: 12),
+          if (snap != null && snap.items.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 40),
+              child: Center(child: Text('设备相册为空，点右上角「存入」添加照片')),
+            ),
+          if (snap != null)
+            for (final it in snap.items)
+              Card(
+                child: ListTile(
+                  leading: Icon(
+                    it.id == snap.activeId ? Icons.check_circle : Icons.image_outlined,
+                    color: it.id == snap.activeId ? cs.primary : null,
+                  ),
+                  title: Text(it.name),
+                  subtitle: Text('${it.passes == 1 ? "6色" : "${it.passes} Pass"} · ${it.sizeKb} KB'),
+                  trailing: Wrap(
+                    spacing: 4,
+                    children: [
+                      TextButton(
+                        onPressed: _loading ? null : () => _show(it, preview: true),
+                        child: const Text('1s预览'),
+                      ),
+                      FilledButton.tonal(
+                        onPressed: _loading ? null : () => _show(it, preview: false),
+                        child: const Text('显示'),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.delete_outline),
+                        onPressed: _loading ? null : () => _delete(it),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+        ],
+      ),
+    );
+  }
 }
