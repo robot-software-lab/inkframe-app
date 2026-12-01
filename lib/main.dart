@@ -175,74 +175,108 @@ class _PhotoTransferTabState extends State<PhotoTransferTab> {
     final r = _rendered;
     if (r == null) return;
     final ble = widget.ble;
-    final totalBytes = r.passes.fold<int>(0, (s, p) => s + p.length);
-    final preferWifi = saveToAlbum || InkFrameAlbumHttp.shouldPreferWifi(totalBytes);
-    final estSec = InkFrameAlbumHttp.estimateBleSeconds(totalBytes);
 
-    if (preferWifi) {
-      final http = InkFrameAlbumHttp(_deviceIp);
-      setState(() {
-        _wifiSending = true;
-        _statusMsg = saveToAlbum
-            ? '正在通过 Wi-Fi 存入设备相册...'
-            : '数据量约 ${(totalBytes / 1024).round()} KB（蓝牙预计 ${estSec.toStringAsFixed(1)}s > 5s），优先尝试 Wi-Fi 极速传输...';
-      });
-      if (await http.isReachable()) {
-        try {
-          if (saveToAlbum) {
-            await http.saveAndDisplay(
-              name: _photoName,
-              passes: r.passes,
-              speed: 1,
-              onProgress: (m) {
-                if (mounted) setState(() => _statusMsg = m);
-              },
-            );
-          } else {
-            await http.displayNow(
-              passes: r.passes,
-              speed: 1,
-              onProgress: (m) {
-                if (mounted) setState(() => _statusMsg = m);
-              },
-            );
-          }
-          if (mounted) setState(() => _wifiSending = false);
-          return;
-        } catch (e) {
-          if (saveToAlbum) {
-            if (mounted) {
-              setState(() {
-                _wifiSending = false;
-                _statusMsg = '存入相册失败：$e';
-              });
-            }
-            return;
-          }
-          // Fall back to BLE for displayNow if Wi-Fi fails
-        }
-      } else if (saveToAlbum) {
-        if (mounted) {
-          setState(() {
-            _wifiSending = false;
-            _statusMsg = '设备未连接同一 Wi-Fi（IP: $_deviceIp），请先在「设备」页配置 Wi-Fi';
-          });
-        }
+    // Estimate actual BLE wire size (after RLE) @ 35 KB/s
+    int estWireBytes = 0;
+    for (final p in r.passes) {
+      final comp = InkFramePipeline.rleEncode(p);
+      estWireBytes += comp.length < p.length ? comp.length : p.length;
+    }
+    final estSec = InkFrameAlbumHttp.estimateBleSeconds(estWireBytes);
+    final needWifi = saveToAlbum || estSec > InkFrameAlbumHttp.wifiThresholdSec;
+
+    if (!needWifi) {
+      if (!ble.isConnected) {
+        if (mounted) setState(() => _statusMsg = '请先点右上角连接设备蓝牙');
         return;
       }
       if (mounted) {
-        setState(() {
-          _wifiSending = false;
-          _statusMsg = 'Wi-Fi 不可达，已自动回退蓝牙传输...';
-        });
+        setState(() => _statusMsg =
+            '蓝牙直传中（约 ${(estWireBytes / 1024).round()} KB，预计 ${estSec.toStringAsFixed(1)}s）...');
       }
-    }
-
-    if (!ble.isConnected) {
-      if (mounted) setState(() => _statusMsg = '请先连接设备蓝牙或确保与设备在同一 Wi-Fi');
+      ble.sendPasses(r.passes, speed: 1);
       return;
     }
-    ble.sendPasses(r.passes, speed: 1);
+
+    // > 5s or saving to album: ask device via BLE to enable Wi-Fi hotspot (or use existing LAN IP)
+    String targetHost = ble.status?.ip ?? '';
+    InkFrameAlbumHttp? http = targetHost.isNotEmpty ? InkFrameAlbumHttp(targetHost) : null;
+    bool reachable = http != null && await http.isReachable();
+
+    if (!reachable && ble.isConnected) {
+      // Trigger device Wi-Fi AP via BLE
+      await ble.enterAPMode();
+      if (!mounted) return;
+      final proceed = await showDialog<String>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('已开启设备 Wi-Fi 热点'),
+          content: Text(
+            '本次数据约 ${(estWireBytes / 1024).round()} KB（蓝牙预计 ${estSec.toStringAsFixed(1)}s > 5s）。\n\n'
+            '已通过蓝牙通知设备开启 Wi-Fi 热点（InkFrame-XXXX），请到手机系统设置连接该 Wi-Fi 后点击「开始 Wi-Fi 传输」。',
+          ),
+          actions: [
+            if (!saveToAlbum)
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, 'ble'),
+                child: const Text('仍用蓝牙传'),
+              ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, 'cancel'),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, 'wifi'),
+              child: const Text('已连上，开始传输'),
+            ),
+          ],
+        ),
+      );
+      if (proceed == 'ble' && !saveToAlbum) {
+        ble.sendPasses(r.passes, speed: 1);
+        return;
+      }
+      if (proceed != 'wifi') return;
+      targetHost = '192.168.4.1';
+      http = InkFrameAlbumHttp(targetHost);
+      reachable = await http.isReachable();
+    }
+
+    if (!reachable || http == null) {
+      if (!saveToAlbum && ble.isConnected) {
+        if (mounted) setState(() => _statusMsg = '未检测到设备 Wi-Fi，已自动回退蓝牙传输...');
+        ble.sendPasses(r.passes, speed: 1);
+      } else if (mounted) {
+        setState(() => _statusMsg = '未连上设备 Wi-Fi（192.168.4.1），请确认连接后再试');
+      }
+      return;
+    }
+
+    setState(() => _wifiSending = true);
+    try {
+      if (saveToAlbum) {
+        await http.saveAndDisplay(
+          name: _photoName,
+          passes: r.passes,
+          speed: 1,
+          onProgress: (m) {
+            if (mounted) setState(() => _statusMsg = m);
+          },
+        );
+      } else {
+        await http.displayNow(
+          passes: r.passes,
+          speed: 1,
+          onProgress: (m) {
+            if (mounted) setState(() => _statusMsg = m);
+          },
+        );
+      }
+    } catch (e) {
+      if (mounted) setState(() => _statusMsg = 'Wi-Fi 传输失败：$e');
+    } finally {
+      if (mounted) setState(() => _wifiSending = false);
+    }
   }
 
   @override
