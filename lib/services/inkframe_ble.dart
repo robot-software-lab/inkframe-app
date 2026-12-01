@@ -717,7 +717,7 @@ class InkFrameBleClient extends ChangeNotifier {
           wireBytes = InkFrameCoreFfi.cryptBlePass(
             nonce: _authNonce!,
             macAscii: _authMacAscii!,
-            passIdx: passIdx,
+            passIdx: wirePass,
             payload: wireBytes,
           );
           beginCmd['enc_s'] = true;
