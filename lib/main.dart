@@ -771,13 +771,13 @@ class _PhotoTransferTabState extends State<PhotoTransferTab> {
                             if (r.fastMono) {
                               final ready = ble.status?.fastMono ?? false;
                               // Glass not pure B/W yet -> one normal (fast-PLL) B/W refresh first.
-                              return ble.sendPasses(
+                              ble.sendPasses(
                                   ready ? r.passes : [r.monoFullPass!],
                                   speed: r.speed.index,
                                   fastMono: ready);
+                              return;
                             }
-                            return ble.sendPasses(r.passes,
-                                speed: r.speed.index);
+                            ble.sendPasses(r.passes, speed: r.speed.index);
                           }
                         : null,
                 icon: const Icon(Icons.bolt),
