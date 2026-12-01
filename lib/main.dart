@@ -116,7 +116,7 @@ class _PhotoTransferTabState extends State<PhotoTransferTab> {
   final ImagePicker _picker = ImagePicker();
   Uint8List? _sourceBytes;
   String _photoName = 'Photo';
-  InkFrameRenderResult? _rendered;
+  InkFrameRenderedFrame? _rendered;
   bool _rendering = false;
   bool _showOriginal = false;
   bool _coverFit = false;
