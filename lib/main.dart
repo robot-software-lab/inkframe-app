@@ -193,58 +193,42 @@ class _PhotoTransferTabState extends State<PhotoTransferTab> {
       return;
     }
 
-    // > 5s or saving to album: ask device via BLE to enable Wi-Fi hotspot (or use existing LAN IP)
-    String targetHost = ble.status?.ip ?? '';
-    InkFrameAlbumHttp? http = targetHost.isNotEmpty ? InkFrameAlbumHttp(targetHost) : null;
-    bool reachable = http != null && await http.isReachable();
+    // > 5s or saving to album: DJI / Toast ultra-low-power Wi-Fi-on-demand flow!
+    // 1) Wake device SoftAP (InkFrame-E6 @ 192.168.4.1) via BLE
+    // 2) Auto-poll 192.168.4.1 until phone connects
+    // 3) Transfer fast over Wi-Fi, then auto turn OFF device Wi-Fi to save battery
+    final http = InkFrameAlbumHttp('192.168.4.1');
+    bool reachable = await http.isReachable();
 
-    if (!reachable && ble.isConnected) {
-      // Trigger device Wi-Fi AP via BLE
+    if (!reachable) {
+      if (!ble.isConnected) {
+        if (mounted) setState(() => _statusMsg = '请先点右上角连接设备蓝牙');
+        return;
+      }
+      if (mounted) setState(() => _statusMsg = '正在通过蓝牙唤醒设备 Wi-Fi 热点...');
       await ble.enterAPMode();
       if (!mounted) return;
-      final proceed = await showDialog<String>(
+      final res = await showDialog<String>(
         context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text('已开启设备 Wi-Fi 热点'),
-          content: Text(
-            '本次数据约 ${(estWireBytes / 1024).round()} KB（蓝牙预计 ${estSec.toStringAsFixed(1)}s > 5s）。\n\n'
-            '已通过蓝牙通知设备开启 Wi-Fi 热点（InkFrame-XXXX），请到手机系统设置连接该 Wi-Fi 后点击「开始 Wi-Fi 传输」。',
-          ),
-          actions: [
-            if (!saveToAlbum)
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, 'ble'),
-                child: const Text('仍用蓝牙传'),
-              ),
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, 'cancel'),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(ctx, 'wifi'),
-              child: const Text('已连上，开始传输'),
-            ),
-          ],
+        barrierDismissible: false,
+        builder: (ctx) => _ApAutoConnectDialog(
+          reason: saveToAlbum
+              ? '存入设备相册需要开启高速 Wi-Fi 通道'
+              : '数据约 ${(estWireBytes / 1024).round()} KB（蓝牙预计 ${estSec.toStringAsFixed(1)}s > 5s）',
+          allowBleFallback: !saveToAlbum,
         ),
       );
-      if (proceed == 'ble' && !saveToAlbum) {
+      if (res == 'ble' && !saveToAlbum) {
+        ble.disableWiFi();
         ble.sendPasses(r.passes, speed: 1);
         return;
       }
-      if (proceed != 'wifi') return;
-      targetHost = '192.168.4.1';
-      http = InkFrameAlbumHttp(targetHost);
-      reachable = await http.isReachable();
-    }
-
-    if (!reachable || http == null) {
-      if (!saveToAlbum && ble.isConnected) {
-        if (mounted) setState(() => _statusMsg = '未检测到设备 Wi-Fi，已自动回退蓝牙传输...');
-        ble.sendPasses(r.passes, speed: 1);
-      } else if (mounted) {
-        setState(() => _statusMsg = '未连上设备 Wi-Fi（192.168.4.1），请确认连接后再试');
+      if (res != 'wifi') {
+        ble.disableWiFi();
+        if (mounted) setState(() => _statusMsg = '已取消，设备 Wi-Fi 已关闭');
+        return;
       }
-      return;
+      reachable = true;
     }
 
     setState(() => _wifiSending = true);
@@ -266,6 +250,14 @@ class _PhotoTransferTabState extends State<PhotoTransferTab> {
             if (mounted) setState(() => _statusMsg = m);
           },
         );
+      }
+      // Auto turn OFF device Wi-Fi immediately after transfer for max battery life
+      await http.turnOffWifi();
+      if (ble.isConnected) ble.disableWiFi();
+      if (mounted) {
+        setState(() => _statusMsg = saveToAlbum
+            ? '已存入设备相册（已自动关闭设备 Wi-Fi 省电）'
+            : '刷新完成（已自动关闭设备 Wi-Fi 省电）');
       }
     } catch (e) {
       if (mounted) setState(() => _statusMsg = 'Wi-Fi 传输失败：$e');
@@ -1067,16 +1059,33 @@ class _AlbumTabState extends State<AlbumTab> {
   bool _loading = false;
   String? _statusMsg;
 
-  InkFrameAlbumHttp get _api {
-    final bleIp = widget.ble.status?.ip ?? '';
-    final host = bleIp.isNotEmpty ? bleIp : _hostCtrl.text.trim();
-    return InkFrameAlbumHttp(host);
+  InkFrameAlbumHttp get _api => InkFrameAlbumHttp('192.168.4.1');
+
+  Future<bool> _ensureApReady(String reason) async {
+    if (await _api.isReachable()) return true;
+    final ble = widget.ble;
+    if (!ble.isConnected) {
+      if (mounted) setState(() => _statusMsg = '请先在「传图」页连接设备蓝牙，再管理相册');
+      return false;
+    }
+    if (mounted) setState(() => _statusMsg = '正在通过蓝牙唤醒设备热点 InkFrame-E6...');
+    await ble.enterAPMode();
+    if (!mounted) return false;
+    final res = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => _ApAutoConnectDialog(reason: reason, allowBleFallback: false),
+    );
+    if (res != 'wifi') {
+      ble.disableWiFi();
+      return false;
+    }
+    return true;
   }
 
   @override
   void initState() {
     super.initState();
-    _refresh();
   }
 
   @override
@@ -1086,10 +1095,7 @@ class _AlbumTabState extends State<AlbumTab> {
   }
 
   Future<void> _refresh() async {
-    final bleIp = widget.ble.status?.ip ?? '';
-    if (bleIp.isNotEmpty && _hostCtrl.text != bleIp) {
-      _hostCtrl.text = bleIp;
-    }
+    if (!await _ensureApReady('读取设备相册需要临时连接设备热点 Wi-Fi')) return;
     setState(() {
       _loading = true;
       _statusMsg = null;
@@ -1098,7 +1104,7 @@ class _AlbumTabState extends State<AlbumTab> {
       final snap = await _api.list();
       if (mounted) setState(() => _snap = snap);
     } catch (_) {
-      if (mounted) setState(() => _statusMsg = '请确保手机与墨水屏连接同一 Wi-Fi');
+      if (mounted) setState(() => _statusMsg = '连接设备热点失败，请确认已连上 InkFrame-E6');
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -1108,10 +1114,11 @@ class _AlbumTabState extends State<AlbumTab> {
     final picker = ImagePicker();
     final picked = await picker.pickMultiImage();
     if (picked.isEmpty) return;
+    if (!await _ensureApReady('批量存入 ${picked.length} 张照片，自动使用高速 Wi-Fi 传输')) return;
 
     setState(() {
       _loading = true;
-      _statusMsg = '已选 ${picked.length} 张照片，自动使用 Wi-Fi 批量传输...';
+      _statusMsg = '已选 ${picked.length} 张照片，正在通过 Wi-Fi 批量存入...';
     });
     try {
       for (var idx = 0; idx < picked.length; idx++) {
@@ -1133,7 +1140,15 @@ class _AlbumTabState extends State<AlbumTab> {
           },
         );
       }
-      await _refresh();
+      final snap = await _api.list();
+      await _api.turnOffWifi();
+      if (widget.ble.isConnected) widget.ble.disableWiFi();
+      if (mounted) {
+        setState(() {
+          _snap = snap;
+          _statusMsg = '全部存入完成（已自动关闭设备 Wi-Fi 省电）';
+        });
+      }
     } catch (e) {
       if (mounted) setState(() => _statusMsg = '写入中断：$e');
     } finally {
@@ -1267,6 +1282,101 @@ class _AlbumTabState extends State<AlbumTab> {
               ),
         ],
       ),
+    );
+  }
+}
+
+
+// Auto-polling dialog for DJI / Insta360 Toast style on-demand SoftAP Wi-Fi transfer
+class _ApAutoConnectDialog extends StatefulWidget {
+  const _ApAutoConnectDialog({
+    required this.reason,
+    required this.allowBleFallback,
+  });
+
+  final String reason;
+  final bool allowBleFallback;
+
+  @override
+  State<_ApAutoConnectDialog> createState() => _ApAutoConnectDialogState();
+}
+
+class _ApAutoConnectDialogState extends State<_ApAutoConnectDialog> {
+  bool _disposed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _poll();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
+
+  Future<void> _poll() async {
+    final http = InkFrameAlbumHttp('192.168.4.1');
+    while (!_disposed && mounted) {
+      if (await http.isReachable()) {
+        if (mounted && !_disposed) Navigator.pop(context, 'wifi');
+        return;
+      }
+      await Future<void>.delayed(const Duration(seconds: 1));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('请连接设备热点 Wi-Fi'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(widget.reason, style: const TextStyle(fontSize: 13)),
+          const SizedBox(height: 12),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: Theme.of(context).colorScheme.surfaceContainerHighest,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: const Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('热点名称：InkFrame-E6', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 15)),
+                SizedBox(height: 4),
+                Text('密码：无密码（直接点击连接）', style: TextStyle(fontSize: 13)),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          const Row(
+            children: [
+              SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)),
+              SizedBox(width: 10),
+              Expanded(
+                child: Text('切回本 App 后将自动开始极速传输，传完自动关闭热点省电…',
+                    style: TextStyle(fontSize: 12)),
+              ),
+            ],
+          ),
+        ],
+      ),
+      actions: [
+        if (widget.allowBleFallback)
+          TextButton(
+            onPressed: () => Navigator.pop(context, 'ble'),
+            child: const Text('改用蓝牙传'),
+          ),
+        TextButton(
+          onPressed: () => Navigator.pop(context, 'cancel'),
+          child: const Text('取消'),
+        ),
+      ],
     );
   }
 }

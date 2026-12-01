@@ -4,7 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 
-const String kInkFrameAppVersion = '0.10.4';
+const String kInkFrameAppVersion = '0.10.5';
 const String kGitHubReleaseRepo = 'robot-software-lab/inkframe-releases';
 
 class GitHubReleaseInfo {

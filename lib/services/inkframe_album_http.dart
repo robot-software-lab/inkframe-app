@@ -129,6 +129,12 @@ class InkFrameAlbumHttp {
     return j['ok'] == true;
   }
 
+  Future<void> turnOffWifi() async {
+    try {
+      await _postEmpty('/api/wifi/off');
+    } catch (_) {}
+  }
+
   Future<void> _sendFrameHttp(
     Uint8List frame,
     int wirePass,

@@ -551,6 +551,12 @@ class InkFrameBleClient extends ChangeNotifier {
     await refreshStatus();
   }
 
+  Future<void> disableWiFi() async {
+    await sendCtrl({'cmd': 'wifi_off'});
+    await Future.delayed(const Duration(milliseconds: 300));
+    await refreshStatus();
+  }
+
   Future<void> clearScreen() => sendCtrl({'cmd': 'clear'});
   Future<void> showQR() => sendCtrl({'cmd': 'qr'});
   Future<void> reboot() => sendCtrl({'cmd': 'reboot'});
