@@ -124,11 +124,6 @@ class _PhotoTransferTabState extends State<PhotoTransferTab> {
   bool _wifiSending = false;
   String? _statusMsg;
 
-  String get _deviceIp {
-    final ip = widget.ble.status?.ip ?? '';
-    return ip.isNotEmpty ? ip : '192.168.5.241';
-  }
-
   Future<void> _pickPhoto() async {
     final picked = await _picker.pickImage(source: ImageSource.gallery);
     if (picked == null) return;

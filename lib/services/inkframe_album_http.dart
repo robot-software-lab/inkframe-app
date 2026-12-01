@@ -138,6 +138,7 @@ class InkFrameAlbumHttp {
     final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
     try {
       final req = await c.postUrl(_uri('/api/frame'));
+      req.contentLength = frame.length;
       req.headers.set('Content-Type', 'application/octet-stream');
       req.headers.set('X-Eink-Format', 'otp6-v1');
       req.headers.set('X-Eink-Pass', '$wirePass');
@@ -147,7 +148,10 @@ class InkFrameAlbumHttp {
       req.headers.set('X-Eink-Speed', '$speed');
       req.add(frame);
       final resp = await req.close();
-      await resp.drain<void>();
+      final body = await resp.transform(utf8.decoder).join();
+      if (resp.statusCode >= 300) {
+        throw Exception('HTTP ${resp.statusCode}: $body');
+      }
     } finally {
       c.close();
     }

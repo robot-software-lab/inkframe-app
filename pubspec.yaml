@@ -1,7 +1,7 @@
 name: inkframe_app
 description: Cross-platform Flutter companion app (iOS & Android) for InkFrame 6-color E-Ink display.
 publish_to: 'none'
-version: 0.10.3+19
+version: 0.10.4+20
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
