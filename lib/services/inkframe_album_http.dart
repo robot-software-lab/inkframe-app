@@ -44,8 +44,30 @@ class InkFrameAlbumHttp {
   InkFrameAlbumHttp(this.host);
   String host;
 
-  Uri _uri(String path, [Map<String, String>? q]) =>
-      Uri.http(host, path, q);
+  /// Measured BLE sustained throughput (~35 KB/s). If estimated BLE transfer > 5s (> 175 KB),
+  /// prefer Wi-Fi HTTP automatically when reachable.
+  static const double bleBytesPerSec = 35.0 * 1024.0;
+  static const double wifiThresholdSec = 5.0;
+
+  static double estimateBleSeconds(int totalBytes) => totalBytes / bleBytesPerSec;
+  static bool shouldPreferWifi(int totalBytes) => estimateBleSeconds(totalBytes) > wifiThresholdSec;
+
+  Uri _uri(String path, [Map<String, String>? q]) => Uri.http(host, path, q);
+
+  Future<bool> isReachable() async {
+    if (host.trim().isEmpty) return false;
+    final c = HttpClient()..connectionTimeout = const Duration(milliseconds: 1200);
+    try {
+      final req = await c.getUrl(_uri('/api/status'));
+      final resp = await req.close().timeout(const Duration(milliseconds: 1500));
+      await resp.drain<void>();
+      return resp.statusCode == 200;
+    } catch (_) {
+      return false;
+    } finally {
+      c.close();
+    }
+  }
 
   Future<Map<String, dynamic>> _getJson(String path) async {
     final c = HttpClient()..connectionTimeout = const Duration(seconds: 4);
@@ -80,6 +102,9 @@ class InkFrameAlbumHttp {
     return h;
   }
 
+  static int _wirePass(int idx, int totalPasses) =>
+      (totalPasses == 2 && idx == 1) ? 5 : idx;
+
   Future<AlbumSnapshot> list() async {
     final j = await _getJson('/api/album');
     final raw = (j['items'] as List<dynamic>? ?? const []);
@@ -104,10 +129,53 @@ class InkFrameAlbumHttp {
     return j['ok'] == true;
   }
 
+  Future<void> _sendFrameHttp(
+    Uint8List frame,
+    int wirePass,
+    int speed,
+    String epoch,
+  ) async {
+    final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+    try {
+      final req = await c.postUrl(_uri('/api/frame'));
+      req.headers.set('Content-Type', 'application/octet-stream');
+      req.headers.set('X-Eink-Format', 'otp6-v1');
+      req.headers.set('X-Eink-Pass', '$wirePass');
+      req.headers.set('X-Eink-Quality', 'best');
+      req.headers.set('X-Eink-Checksum', _fnv1a32(frame).toRadixString(16).padLeft(8, '0'));
+      req.headers.set('X-Eink-Rotation-Epoch', epoch);
+      req.headers.set('X-Eink-Speed', '$speed');
+      req.add(frame);
+      final resp = await req.close();
+      await resp.drain<void>();
+    } finally {
+      c.close();
+    }
+    for (var w = 0; w < 180; w++) {
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      final s = await _getJson('/api/status');
+      if (s['job'] == 'idle') break;
+    }
+  }
+
+  Future<void> displayNow({
+    required List<Uint8List> passes,
+    int speed = 1,
+    void Function(String status)? onProgress,
+  }) async {
+    final st = await _getJson('/api/status');
+    final epoch = '${st['rotation_epoch'] ?? 1}';
+    for (var i = 0; i < passes.length; i++) {
+      onProgress?.call('Wi-Fi 极速传输中 (${i + 1}/${passes.length})...');
+      await _sendFrameHttp(passes[i], _wirePass(i, passes.length), speed, epoch);
+    }
+    onProgress?.call('已刷新到墨水屏');
+  }
+
   Future<void> saveAndDisplay({
     required String name,
     required List<Uint8List> passes,
-    required int speed,
+    int speed = 1,
     void Function(String status)? onProgress,
   }) async {
     final safeName = name.replaceAll(RegExp(r'[^a-zA-Z0-9_\-\u4e00-\u9fa5]'), '_');
@@ -125,32 +193,11 @@ class InkFrameAlbumHttp {
     }
 
     for (var i = 0; i < passes.length; i++) {
-      onProgress?.call('正在传输并写入 Pass ${i + 1}/${passes.length}...');
-      final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
-      try {
-        final req = await c.postUrl(_uri('/api/frame'));
-        req.headers.set('Content-Type', 'application/octet-stream');
-        req.headers.set('X-Eink-Format', 'otp6-v1');
-        req.headers.set('X-Eink-Pass', '$i');
-        req.headers.set('X-Eink-Quality', 'best');
-        req.headers.set('X-Eink-Checksum', _fnv1a32(passes[i]).toRadixString(16).padLeft(8, '0'));
-        req.headers.set('X-Eink-Rotation-Epoch', epoch);
-        req.headers.set('X-Eink-Speed', '$speed');
-        req.add(passes[i]);
-        final resp = await req.close();
-        await resp.drain<void>();
-      } finally {
-        c.close();
-      }
-      // Wait for device idle
-      for (var w = 0; w < 180; w++) {
-        await Future<void>.delayed(const Duration(milliseconds: 300));
-        final s = await _getJson('/api/status');
-        if (s['job'] == 'idle') break;
-      }
+      onProgress?.call('Wi-Fi 传输并存入 (${i + 1}/${passes.length})...');
+      await _sendFrameHttp(passes[i], _wirePass(i, passes.length), speed, epoch);
       await _postEmpty('/api/album/save_commit', {'pass_end': '$i'});
     }
     await _postEmpty('/api/album/save_commit');
-    onProgress?.call('已存入设备相册！');
+    onProgress?.call('已存入设备相册');
   }
 }

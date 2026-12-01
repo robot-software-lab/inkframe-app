@@ -102,7 +102,7 @@ class _HomeShellState extends State<HomeShell> {
   }
 }
 
-// MARK: - Tab 1: Photo Picker + OKLab Preview + BLE Push
+// MARK: - Tab 1: Consumer Photo Display (Pure-W 30-Color Default + Smart BLE/Wi-Fi Auto Transport)
 
 class PhotoTransferTab extends StatefulWidget {
   const PhotoTransferTab({super.key, required this.ble});
@@ -115,717 +115,335 @@ class PhotoTransferTab extends StatefulWidget {
 class _PhotoTransferTabState extends State<PhotoTransferTab> {
   final ImagePicker _picker = ImagePicker();
   Uint8List? _sourceBytes;
-  InkFrameRenderedFrame? _rendered;
-  bool _isRendering = false;
+  String _photoName = 'Photo';
+  InkFrameRenderResult? _rendered;
+  bool _rendering = false;
   bool _showOriginal = false;
-  bool _followDeviceRotation = true;
-  InkFrameRenderOptions _options = const InkFrameRenderOptions();
-  int _renderTicket = 0;
-  int? _lastDeviceRot;
-  Timer? _sliderDebounce;
+  bool _coverFit = false;
+  int _rotation = 0;
+  bool _wifiSending = false;
+  String? _statusMsg;
 
-  @override
-  void dispose() {
-    _sliderDebounce?.cancel();
-    super.dispose();
+  String get _deviceIp {
+    final ip = widget.ble.status?.ip ?? '';
+    return ip.isNotEmpty ? ip : '192.168.5.241';
   }
 
-  @override
-  void didUpdateWidget(covariant PhotoTransferTab oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    final rot = widget.ble.status?.rot;
-    if (_followDeviceRotation && rot != null && rot != _lastDeviceRot) {
-      _lastDeviceRot = rot;
-      if (_options.rotation != rot) {
-        _options = _options.copyWith(rotation: rot);
-        if (_sourceBytes != null) {
-          _triggerRender();
-        }
+  Future<void> _pickPhoto() async {
+    final picked = await _picker.pickImage(source: ImageSource.gallery);
+    if (picked == null) return;
+    final bytes = await picked.readAsBytes();
+    setState(() {
+      _sourceBytes = bytes;
+      _photoName = picked.name.split('.').first;
+      _showOriginal = false;
+      _statusMsg = null;
+    });
+    await _reRender();
+  }
+
+  Future<void> _reRender() async {
+    final src = _sourceBytes;
+    if (src == null) return;
+    setState(() => _rendering = true);
+    try {
+      final res = await InkFramePipeline.renderAsync(
+        src,
+        InkFrameRenderOptions(
+          colorMode: InkFrameColorMode.lut30,
+          fitMode: _coverFit ? InkFrameFitMode.cover : InkFrameFitMode.contain,
+          rotation: _rotation,
+        ),
+      );
+      if (mounted) {
+        setState(() {
+          _rendered = res;
+          _rendering = false;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _rendering = false;
+          _statusMsg = '渲染失败：$e';
+        });
       }
     }
   }
 
-  Future<void> _pickImage() async {
-    try {
-      final XFile? picked = await _picker.pickImage(source: ImageSource.gallery);
-      if (picked == null) return;
-      final bytes = await picked.readAsBytes();
-      if (!mounted) return;
-      final devRot = widget.ble.status?.rot;
+  Future<void> _sendNow({bool saveToAlbum = false}) async {
+    final r = _rendered;
+    if (r == null) return;
+    final ble = widget.ble;
+    final totalBytes = r.passes.fold<int>(0, (s, p) => s + p.length);
+    final preferWifi = saveToAlbum || InkFrameAlbumHttp.shouldPreferWifi(totalBytes);
+    final estSec = InkFrameAlbumHttp.estimateBleSeconds(totalBytes);
+
+    if (preferWifi) {
+      final http = InkFrameAlbumHttp(_deviceIp);
       setState(() {
-        _sourceBytes = bytes;
-        _showOriginal = false;
-        if (_followDeviceRotation && devRot != null) {
-          _options = _options.copyWith(rotation: devRot);
+        _wifiSending = true;
+        _statusMsg = saveToAlbum
+            ? '正在通过 Wi-Fi 存入设备相册...'
+            : '数据量约 ${(totalBytes / 1024).round()} KB（蓝牙预计 ${estSec.toStringAsFixed(1)}s > 5s），优先尝试 Wi-Fi 极速传输...';
+      });
+      if (await http.isReachable()) {
+        try {
+          if (saveToAlbum) {
+            await http.saveAndDisplay(
+              name: _photoName,
+              passes: r.passes,
+              speed: 1,
+              onProgress: (m) {
+                if (mounted) setState(() => _statusMsg = m);
+              },
+            );
+          } else {
+            await http.displayNow(
+              passes: r.passes,
+              speed: 1,
+              onProgress: (m) {
+                if (mounted) setState(() => _statusMsg = m);
+              },
+            );
+          }
+          if (mounted) setState(() => _wifiSending = false);
+          return;
+        } catch (e) {
+          if (saveToAlbum) {
+            if (mounted) {
+              setState(() {
+                _wifiSending = false;
+                _statusMsg = '存入相册失败：$e';
+              });
+            }
+            return;
+          }
+          // Fall back to BLE for displayNow if Wi-Fi fails
         }
-      });
-      await _triggerRender();
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('选图失败：$e')),
-      );
+      } else if (saveToAlbum) {
+        if (mounted) {
+          setState(() {
+            _wifiSending = false;
+            _statusMsg = '设备未连接同一 Wi-Fi（IP: $_deviceIp），请先在「设备」页配置 Wi-Fi';
+          });
+        }
+        return;
+      }
+      if (mounted) {
+        setState(() {
+          _wifiSending = false;
+          _statusMsg = 'Wi-Fi 不可达，已自动回退蓝牙传输...';
+        });
+      }
     }
-  }
 
-  Future<void> _triggerRender() async {
-    final src = _sourceBytes;
-    if (src == null) return;
-    final ticket = ++_renderTicket;
-    final opts = _options;
-    setState(() => _isRendering = true);
-    try {
-      final res = await InkFramePipeline.renderAsync(src, opts);
-      if (!mounted || ticket != _renderTicket) return;
-      setState(() {
-        _rendered = res;
-        _isRendering = false;
-      });
-    } catch (e) {
-      if (!mounted || ticket != _renderTicket) return;
-      setState(() => _isRendering = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('图像处理失败：$e')),
-      );
+    if (!ble.isConnected) {
+      if (mounted) setState(() => _statusMsg = '请先连接设备蓝牙或确保与设备在同一 Wi-Fi');
+      return;
     }
-  }
-
-  void _updateOptions(InkFrameRenderOptions next, {bool debounce = false}) {
-    setState(() => _options = next);
-    _sliderDebounce?.cancel();
-    if (debounce) {
-      _sliderDebounce = Timer(const Duration(milliseconds: 140), _triggerRender);
-    } else {
-      _triggerRender();
-    }
+    ble.sendPasses(r.passes, speed: 1);
   }
 
   @override
   Widget build(BuildContext context) {
     final ble = widget.ble;
     final cs = Theme.of(context).colorScheme;
+    final busy = _rendering || _wifiSending || ble.isBusy;
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('InkFrame'),
+        title: const Text('InkFrame', style: TextStyle(fontWeight: FontWeight.w600)),
         actions: [
-          FilledButton.tonalIcon(
-            onPressed: _pickImage,
-            icon: const Icon(Icons.add_photo_alternate_outlined, size: 18),
-            label: const Text('选图'),
+          Padding(
+            padding: const EdgeInsets.only(right: 12),
+            child: ActionChip(
+              avatar: Icon(
+                Icons.circle,
+                size: 10,
+                color: ble.isConnected ? Colors.greenAccent : cs.outline,
+              ),
+              label: Text(
+                ble.isConnected
+                    ? '${ble.deviceName} · ${ble.status?.soc ?? 0}%'
+                    : (ble.connPhase == BleConnPhase.scanning ? '搜索中...' : '连接设备'),
+                style: const TextStyle(fontSize: 12),
+              ),
+              onPressed: ble.isConnected
+                  ? () => ble.disconnect()
+                  : () => ble.scanAndConnect(),
+            ),
           ),
-          const SizedBox(width: 12),
         ],
       ),
       body: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+        padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
         children: [
-          _buildConnCard(ble, cs),
-          const SizedBox(height: 12),
-          _buildPreviewCard(cs),
-          if (_sourceBytes != null) ...[
-            const SizedBox(height: 12),
-            _buildOptionsCard(ble),
-            const SizedBox(height: 10),
-            _buildSlidersCard(),
-            const SizedBox(height: 14),
-            _buildSendSection(ble),
-          ],
-        ],
-      ),
-    );
-  }
-
-  Widget _buildConnCard(InkFrameBleClient ble, ColorScheme cs) {
-    final Color dotColor = ble.isConnected
-        ? Colors.green
-        : (ble.connPhase == BleConnPhase.scanning ||
-                ble.connPhase == BleConnPhase.connecting
-            ? Colors.orange
-            : Colors.grey);
-
-    return Card(
-      elevation: 0,
-      color: cs.surfaceContainerHighest.withValues(alpha: 0.55),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-        child: Row(
-          children: [
-            Container(
-              width: 10,
-              height: 10,
-              decoration: BoxDecoration(color: dotColor, shape: BoxShape.circle),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    ble.isConnected ? ble.deviceName : ble.connDetail,
-                    style: const TextStyle(fontWeight: FontWeight.w600),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    ble.status != null
-                        ? '电量 ${ble.status!.soc}% · ${ble.status!.rot}° · MTU ${ble.status!.mtu}B'
-                        : 'BLE 5.0 直连，无需 Wi-Fi 局域网',
-                    style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
-                  ),
-                ],
-              ),
-            ),
-            if (ble.isConnected)
-              OutlinedButton(
-                onPressed: ble.disconnect,
-                child: const Text('断开'),
-              )
-            else
-              FilledButton(
-                onPressed: (ble.connPhase == BleConnPhase.scanning ||
-                        ble.connPhase == BleConnPhase.connecting)
-                    ? null
-                    : ble.scanAndConnect,
-                child: Text(ble.connPhase == BleConnPhase.scanning
-                    ? '扫描中…'
-                    : '连接蓝牙'),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildPreviewCard(ColorScheme cs) {
-    final Uint8List? displayBytes =
-        _showOriginal ? _sourceBytes : (_rendered?.previewPng ?? _sourceBytes);
-
-    return Column(
-      children: [
-        GestureDetector(
-          onTap: _sourceBytes == null ? _pickImage : null,
-          child: Container(
-            width: double.infinity,
-            constraints: const BoxConstraints(minHeight: 300, maxHeight: 420),
-            decoration: BoxDecoration(
-              color: const Color(0xFF111412),
-              borderRadius: BorderRadius.circular(16),
-            ),
-            padding: const EdgeInsets.all(10),
-            child: Stack(
-              alignment: Alignment.center,
-              children: [
-                if (displayBytes != null)
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(8),
-                    child: Image.memory(
-                      displayBytes,
-                      fit: BoxFit.contain,
-                      filterQuality: _showOriginal
-                          ? FilterQuality.medium
-                          : FilterQuality.none,
-                      gaplessPlayback: true,
+          // Realistic white E-Ink photo frame preview
+          Center(
+            child: GestureDetector(
+              onTap: _rendered != null
+                  ? () => setState(() => _showOriginal = !_showOriginal)
+                  : _pickPhoto,
+              child: Container(
+                constraints: const BoxConstraints(maxWidth: 320, maxHeight: 440),
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF3F2EE),
+                  borderRadius: BorderRadius.circular(22),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.35),
+                      blurRadius: 22,
+                      offset: const Offset(0, 10),
                     ),
-                  )
-                else
-                  const Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(Icons.photo_outlined, size: 46, color: Colors.white70),
-                      SizedBox(height: 10),
-                      Text(
-                        '点击从相册选择照片',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontSize: 16,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      SizedBox(height: 4),
-                      Text(
-                        '本地 OKLab 六色算法实时预览 · 3 秒蓝牙刷屏',
-                        style: TextStyle(color: Colors.white60, fontSize: 12),
-                      ),
-                    ],
-                  ),
-                if (_isRendering)
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 16, vertical: 12),
-                    decoration: BoxDecoration(
-                      color: Colors.black87,
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: const Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2,
-                            color: Colors.white,
-                          ),
-                        ),
-                        SizedBox(width: 10),
-                        Text('六色抖动计算中…',
-                            style: TextStyle(color: Colors.white)),
-                      ],
-                    ),
-                  ),
-              ],
-            ),
-          ),
-        ),
-        if (_rendered != null) ...[
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              Text(
-                '${_rendered!.logicalWidth}×${_rendered!.logicalHeight} · ${_rendered!.elapsedMs}ms · ${_rendered!.fnvHex}',
-                style: TextStyle(
-                  fontSize: 12,
-                  fontFamily: 'monospace',
-                  color: cs.onSurfaceVariant,
-                ),
-              ),
-              const Spacer(),
-              OutlinedButton.icon(
-                onPressed: () => setState(() => _showOriginal = !_showOriginal),
-                icon: const Icon(Icons.compare, size: 16),
-                label: Text(_showOriginal ? '看六色效果' : '对比原图'),
-                style: OutlinedButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                ),
-              ),
-            ],
-          ),
-        ],
-      ],
-    );
-  }
-
-  Widget _buildOptionsCard(InkFrameBleClient ble) {
-    final cs = Theme.of(context).colorScheme;
-    return Card(
-      elevation: 0,
-      color: cs.surfaceContainerHighest.withValues(alpha: 0.55),
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          children: [
-            Row(
-              children: [
-                const Text('色彩驱动', style: TextStyle(fontWeight: FontWeight.w500)),
-                const Spacer(),
-                SegmentedButton<InkFrameColorMode>(
-                  showSelectedIcon: false,
-                  segments: InkFrameColorMode.values
-                      .map((m) => ButtonSegment(value: m, label: Text(m.label)))
-                      .toList(),
-                  selected: {_options.colorMode},
-                  onSelectionChanged: (s) =>
-                      _updateOptions(_options.copyWith(colorMode: s.first)),
-                ),
-              ],
-            ),
-            const Divider(height: 14),
-            Row(
-              children: [
-                const Text('调色预设', style: TextStyle(fontWeight: FontWeight.w500)),
-                const Spacer(),
-                DropdownButton<InkFrameTonePreset>(
-                  value: _options.preset,
-                  underline: const SizedBox.shrink(),
-                  onChanged: (v) {
-                    if (v != null) _updateOptions(_options.copyWith(preset: v));
-                  },
-                  items: InkFrameTonePreset.values
-                      .map((p) => DropdownMenuItem(value: p, child: Text(p.label)))
-                      .toList(),
-                ),
-              ],
-            ),
-            const Divider(height: 12),
-            Row(
-              children: [
-                const Text('蛇形抖动', style: TextStyle(fontWeight: FontWeight.w500)),
-                const Spacer(),
-                DropdownButton<InkFrameDitherKernel>(
-                  value: _options.kernel,
-                  underline: const SizedBox.shrink(),
-                  onChanged: (v) {
-                    if (v != null) _updateOptions(_options.copyWith(kernel: v));
-                  },
-                  items: InkFrameDitherKernel.values
-                      .map((k) => DropdownMenuItem(value: k, child: Text(k.label)))
-                      .toList(),
-                ),
-              ],
-            ),
-            const Divider(height: 12),
-            Row(
-              children: [
-                const Text('环境光色板', style: TextStyle(fontWeight: FontWeight.w500)),
-                const Spacer(),
-                DropdownButton<InkFrameLightProfile>(
-                  value: _options.lightProfile,
-                  underline: const SizedBox.shrink(),
-                  onChanged: (v) {
-                    if (v != null) {
-                      _updateOptions(_options.copyWith(lightProfile: v));
-                    }
-                  },
-                  items: InkFrameLightProfile.values
-                      .map((lp) => DropdownMenuItem(value: lp, child: Text(lp.label)))
-                      .toList(),
-                ),
-              ],
-            ),
-            const Divider(height: 12),
-            Row(
-              children: [
-                const Text('画框白边', style: TextStyle(fontWeight: FontWeight.w500)),
-                const Spacer(),
-                SegmentedButton<InkFrameBorderStyle>(
-                  showSelectedIcon: false,
-                  segments: InkFrameBorderStyle.values
-                      .map((b) => ButtonSegment(value: b, label: Text(b.label)))
-                      .toList(),
-                  selected: {_options.border},
-                  onSelectionChanged: (s) =>
-                      _updateOptions(_options.copyWith(border: s.first)),
-                ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('快速黑白刷新（实验）',
-                  style: TextStyle(fontWeight: FontWeight.w500)),
-              subtitle: const Text('约 3 秒、仅黑白；首次先做一次完整黑白刷新，之后每次约 3 秒；多次后建议完整刷新一次'),
-              value: _options.fastMono,
-              onChanged: (ble.status?.fmCapable ?? false)
-                  ? (v) => _updateOptions(_options.copyWith(fastMono: v))
-                  : null,
-            ),
-            const Divider(height: 16),
-            Row(
-              children: [
-                const Text('刷新速度', style: TextStyle(fontWeight: FontWeight.w500)),
-                const Spacer(),
-                SegmentedButton<InkFrameSpeed>(
-                  showSelectedIcon: false,
-                  segments: InkFrameSpeed.values
-                      .map((d) => ButtonSegment(
-                          value: d,
-                          enabled: d != InkFrameSpeed.turbo ||
-                              _options.colorMode == InkFrameColorMode.otp6,
-                          label: Text(d.label)))
-                      .toList(),
-                  selected: {_options.effectiveSpeed},
-                  onSelectionChanged: (s) =>
-                      _updateOptions(_options.copyWith(speed: s.first)),
-                ),
-              ],
-            ),
-            const Divider(height: 16),
-            Row(
-              children: [
-                const Text('灰阶降噪', style: TextStyle(fontWeight: FontWeight.w500)),
-                const Spacer(),
-                SegmentedButton<InkFrameDenoiseLevel>(
-                  showSelectedIcon: false,
-                  segments: InkFrameDenoiseLevel.values
-                      .map((d) => ButtonSegment(value: d, label: Text(d.label)))
-                      .toList(),
-                  selected: {_options.denoise},
-                  onSelectionChanged: (s) =>
-                      _updateOptions(_options.copyWith(denoise: s.first)),
-                ),
-              ],
-            ),
-            const Divider(height: 16),
-            Row(
-              children: [
-                const Text('屏幕方向', style: TextStyle(fontWeight: FontWeight.w500)),
-                const Spacer(),
-                DropdownButton<int>(
-                  value: _followDeviceRotation ? -1 : _options.rotation,
-                  underline: const SizedBox.shrink(),
-                  onChanged: (v) {
-                    if (v == null) return;
-                    if (v == -1) {
-                      setState(() => _followDeviceRotation = true);
-                      _updateOptions(
-                          _options.copyWith(rotation: ble.status?.rot ?? 0));
-                    } else {
-                      setState(() => _followDeviceRotation = false);
-                      _updateOptions(_options.copyWith(rotation: v));
-                    }
-                  },
-                  items: const [
-                    DropdownMenuItem(value: -1, child: Text('跟随设备')),
-                    DropdownMenuItem(value: 0, child: Text('竖 0° (480×720)')),
-                    DropdownMenuItem(value: 90, child: Text('横 90° (720×480)')),
-                    DropdownMenuItem(value: 180, child: Text('竖 180° (480×720)')),
-                    DropdownMenuItem(value: 270, child: Text('横 270° (720×480)')),
                   ],
                 ),
-              ],
-            ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('异色噪点抑制（干净天空/肤色）',
-                  style: TextStyle(fontWeight: FontWeight.w500, fontSize: 14)),
-              value: _options.antiSpeckle,
-              onChanged: (v) =>
-                  _updateOptions(_options.copyWith(antiSpeckle: v)),
-            ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('黑白墨水模式',
-                  style: TextStyle(fontWeight: FontWeight.w500, fontSize: 14)),
-              value: _options.grayscale,
-              onChanged: (v) => _updateOptions(_options.copyWith(grayscale: v)),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildSlidersCard() {
-    final cs = Theme.of(context).colorScheme;
-    return Card(
-      elevation: 0,
-      color: cs.surfaceContainerHighest.withValues(alpha: 0.55),
-      child: ExpansionTile(
-        shape: const Border(),
-        title: Row(
-          children: [
-            const Text('画质微调（曝光 / 锐化 / 点扩大）',
-                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
-            const Spacer(),
-            if (_options.hasManualTweaks)
-              TextButton(
-                onPressed: () => _updateOptions(
-                  _options.copyWith(
-                    exposure: 0.0,
-                    contrast: 0.0,
-                    saturation: 1.0,
-                    sharpness: 0.35,
-                    warmth: 0.0,
-                    dotGain: 0.45,
-                    shadows: 0.20,
-                    localContrast: 0.25,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(8),
+                  child: AspectRatio(
+                    aspectRatio: 2 / 3,
+                    child: _sourceBytes == null
+                        ? Container(
+                            color: const Color(0xFFE5E4DF),
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Icon(Icons.add_photo_alternate_outlined,
+                                    size: 48, color: Colors.grey.shade600),
+                                const SizedBox(height: 10),
+                                Text('点击选择照片',
+                                    style: TextStyle(
+                                        color: Colors.grey.shade700,
+                                        fontWeight: FontWeight.w500)),
+                              ],
+                            ),
+                          )
+                        : Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              if (_showOriginal || _rendered == null)
+                                Image.memory(_sourceBytes!, fit: BoxFit.contain)
+                              else
+                                Image.memory(_rendered!.previewPng, fit: BoxFit.contain),
+                              if (_rendering)
+                                Container(
+                                  color: Colors.black38,
+                                  child: const Center(child: CircularProgressIndicator()),
+                                ),
+                              if (_rendered != null)
+                                Positioned(
+                                  right: 8,
+                                  bottom: 8,
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                    decoration: BoxDecoration(
+                                      color: Colors.black54,
+                                      borderRadius: BorderRadius.circular(12),
+                                    ),
+                                    child: Text(
+                                      _showOriginal ? '原图' : '墨水屏效果 (轻触对比)',
+                                      style: const TextStyle(color: Colors.white, fontSize: 11),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
                   ),
                 ),
-                style: TextButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                ),
-                child: const Text('重置'),
-              ),
-          ],
-        ),
-        childrenPadding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
-        children: [
-          _sliderRow(
-            label: '曝光',
-            valueText: '${_options.exposure >= 0 ? '+' : ''}${_options.exposure.toStringAsFixed(2)} EV',
-            value: _options.exposure,
-            min: -1.0,
-            max: 1.0,
-            onChanged: (v) => _updateOptions(_options.copyWith(exposure: v), debounce: true),
-          ),
-          _sliderRow(
-            label: '对比度',
-            valueText: '${(_options.contrast * 100).round()}%',
-            value: _options.contrast,
-            min: -0.5,
-            max: 0.5,
-            onChanged: (v) => _updateOptions(_options.copyWith(contrast: v), debounce: true),
-          ),
-          _sliderRow(
-            label: '饱和度',
-            valueText: '${(_options.saturation * 100).round()}%',
-            value: _options.saturation,
-            min: 0.5,
-            max: 1.8,
-            onChanged: (v) => _updateOptions(_options.copyWith(saturation: v), debounce: true),
-          ),
-          _sliderRow(
-            label: '局部立体反差 (CLAHE)',
-            valueText: '${(_options.localContrast * 100).round()}%',
-            value: _options.localContrast,
-            min: 0.0,
-            max: 1.0,
-            onChanged: (v) =>
-                _updateOptions(_options.copyWith(localContrast: v), debounce: true),
-          ),
-          _sliderRow(
-            label: '边缘锐化',
-            valueText: '${(_options.sharpness * 100).round()}%',
-            value: _options.sharpness,
-            min: 0.0,
-            max: 1.0,
-            onChanged: (v) => _updateOptions(_options.copyWith(sharpness: v), debounce: true),
-          ),
-          _sliderRow(
-            label: '色温冷暖',
-            valueText: _options.warmth.abs() < 0.03
-                ? '标准'
-                : (_options.warmth > 0
-                    ? '暖 +${(_options.warmth * 100).round()}'
-                    : '冷 ${(_options.warmth * 100).round()}'),
-            value: _options.warmth,
-            min: -1.0,
-            max: 1.0,
-            onChanged: (v) => _updateOptions(_options.copyWith(warmth: v), debounce: true),
-          ),
-          _sliderRow(
-            label: '阴影提亮',
-            valueText: '${(_options.shadows * 100).round()}%',
-            value: _options.shadows,
-            min: 0.0,
-            max: 1.0,
-            onChanged: (v) => _updateOptions(_options.copyWith(shadows: v), debounce: true),
-          ),
-          _sliderRow(
-            label: '点扩大补偿',
-            valueText: '${(_options.dotGain * 100).round()}%',
-            value: _options.dotGain,
-            min: 0.0,
-            max: 1.0,
-            onChanged: (v) => _updateOptions(_options.copyWith(dotGain: v), debounce: true),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _sliderRow({
-    required String label,
-    required String valueText,
-    required double value,
-    required double min,
-    required double max,
-    required ValueChanged<double> onChanged,
-  }) {
-    return Column(
-      children: [
-        Row(
-          children: [
-            Text(label, style: const TextStyle(fontSize: 13)),
-            const Spacer(),
-            Text(
-              valueText,
-              style: TextStyle(
-                fontSize: 12,
-                fontFamily: 'monospace',
-                color: Theme.of(context).colorScheme.onSurfaceVariant,
               ),
             ),
+          ),
+          const SizedBox(height: 18),
+
+          // Minimal 3-button photo toolbar
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              FilledButton.tonalIcon(
+                onPressed: busy ? null : _pickPhoto,
+                icon: const Icon(Icons.photo_library_outlined, size: 18),
+                label: const Text('选图'),
+              ),
+              const SizedBox(width: 10),
+              OutlinedButton.icon(
+                onPressed: (_sourceBytes == null || busy)
+                    ? null
+                    : () {
+                        setState(() => _rotation = (_rotation + 90) % 360);
+                        _reRender();
+                      },
+                icon: const Icon(Icons.rotate_right, size: 18),
+                label: const Text('旋转'),
+              ),
+              const SizedBox(width: 10),
+              OutlinedButton.icon(
+                onPressed: (_sourceBytes == null || busy)
+                    ? null
+                    : () {
+                        setState(() => _coverFit = !_coverFit);
+                        _reRender();
+                      },
+                icon: Icon(_coverFit ? Icons.fit_screen : Icons.crop_free, size: 18),
+                label: Text(_coverFit ? '铺满' : '留白'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 18),
+
+          // Status / BLE progress feedback
+          if (ble.isBusy) ...[
+            LinearProgressIndicator(value: ble.uploadProgress > 0 ? ble.uploadProgress : null),
+            const SizedBox(height: 6),
+            Text(ble.transferDetail,
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 13, color: cs.primary)),
+            const SizedBox(height: 12),
+          ] else if (_statusMsg != null) ...[
+            if (_wifiSending) const LinearProgressIndicator(),
+            if (_wifiSending) const SizedBox(height: 6),
+            Text(_statusMsg!,
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 13, color: cs.primary)),
+            const SizedBox(height: 12),
           ],
-        ),
-        SliderTheme(
-          data: SliderTheme.of(context).copyWith(
-            trackHeight: 3,
-            thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
-          ),
-          child: Slider(
-            value: value.clamp(min, max),
-            min: min,
-            max: max,
-            onChanged: onChanged,
-          ),
-        ),
-      ],
-    );
-  }
 
-  Widget _buildSendSection(InkFrameBleClient ble) {
-    final canSend =
-        ble.isConnected && _rendered != null && !_isRendering && !ble.isBusy;
-
-    String btnText = '蓝牙极速发送到屏幕';
-    if (ble.transferPhase == BleTransferPhase.requestingReady) {
-      btnText = '准备接收…';
-    } else if (ble.transferPhase == BleTransferPhase.uploading) {
-      btnText = '蓝牙传输中…';
-    } else if (ble.transferPhase == BleTransferPhase.refreshing) {
-      btnText = '墨水屏刷新中…';
-    }
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: FilledButton.icon(
-                onPressed:
-                    canSend
-                        ? () {
-                            final r = _rendered!;
-                            if (r.fastMono) {
-                              final ready = ble.status?.fastMono ?? false;
-                              // Glass not pure B/W yet -> one normal (fast-PLL) B/W refresh first.
-                              ble.sendPasses(
-                                  ready ? r.passes : [r.monoFullPass!],
-                                  speed: r.speed.index,
-                                  fastMono: ready);
-                              return;
-                            }
-                            ble.sendPasses(r.passes, speed: r.speed.index);
-                          }
-                        : null,
-                icon: const Icon(Icons.bolt),
-                label: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 12),
-                  child: Text(btnText,
-                      style: const TextStyle(
-                          fontSize: 15, fontWeight: FontWeight.w600)),
+          // Primary consumer actions
+          Row(
+            children: [
+              Expanded(
+                flex: 3,
+                child: FilledButton.icon(
+                  onPressed: (_rendered != null && !busy)
+                      ? () => _sendNow(saveToAlbum: false)
+                      : null,
+                  icon: const Icon(Icons.bolt),
+                  label: const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 14),
+                    child: Text('立刻上屏',
+                        style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+                  ),
                 ),
               ),
-            ),
-            if (ble.isBusy) ...[
-              const SizedBox(width: 8),
-              OutlinedButton(
-                onPressed: ble.abortTransfer,
-                style: OutlinedButton.styleFrom(foregroundColor: Colors.red),
-                child: const Padding(
-                  padding: EdgeInsets.symmetric(vertical: 12),
-                  child: Text('中止'),
+              const SizedBox(width: 10),
+              Expanded(
+                flex: 2,
+                child: FilledButton.tonalIcon(
+                  onPressed: (_rendered != null && !busy)
+                      ? () => _sendNow(saveToAlbum: true)
+                      : null,
+                  icon: const Icon(Icons.collections_bookmark_outlined, size: 18),
+                  label: const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 14),
+                    child: Text('存入相册',
+                        style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+                  ),
                 ),
               ),
             ],
-          ],
-        ),
-        if (ble.transferPhase == BleTransferPhase.uploading) ...[
-          const SizedBox(height: 10),
-          LinearProgressIndicator(value: ble.uploadProgress),
-        ] else if (ble.transferPhase == BleTransferPhase.refreshing ||
-            ble.transferPhase == BleTransferPhase.requestingReady) ...[
-          const SizedBox(height: 10),
-          const LinearProgressIndicator(),
-        ],
-        if (ble.transferDetail.isNotEmpty) ...[
-          const SizedBox(height: 8),
-          Text(
-            ble.transferDetail,
-            textAlign: TextAlign.center,
-            style: TextStyle(
-              fontSize: 13,
-              color: ble.transferPhase == BleTransferPhase.failed
-                  ? Colors.red
-                  : (ble.transferPhase == BleTransferPhase.done
-                      ? Colors.green
-                      : Theme.of(context).colorScheme.onSurfaceVariant),
-            ),
           ),
         ],
-      ],
+      ),
     );
   }
 }
@@ -1404,7 +1022,7 @@ class _DeviceControlTabState extends State<DeviceControlTab> {
 }
 
 
-// MARK: - Tab 2: Device Photo Album Manager (Wi-Fi HTTP + BOOT Button Quick-Switch)
+// MARK: - Tab 2: Device Photo Album Manager (Batch Upload + Auto Wi-Fi/BLE + BOOT Quick-Switch)
 
 class AlbumTab extends StatefulWidget {
   const AlbumTab({super.key, required this.ble});
@@ -1420,7 +1038,11 @@ class _AlbumTabState extends State<AlbumTab> {
   bool _loading = false;
   String? _statusMsg;
 
-  InkFrameAlbumHttp get _api => InkFrameAlbumHttp(_hostCtrl.text.trim());
+  InkFrameAlbumHttp get _api {
+    final bleIp = widget.ble.status?.ip ?? '';
+    final host = bleIp.isNotEmpty ? bleIp : _hostCtrl.text.trim();
+    return InkFrameAlbumHttp(host);
+  }
 
   @override
   void initState() {
@@ -1435,6 +1057,10 @@ class _AlbumTabState extends State<AlbumTab> {
   }
 
   Future<void> _refresh() async {
+    final bleIp = widget.ble.status?.ip ?? '';
+    if (bleIp.isNotEmpty && _hostCtrl.text != bleIp) {
+      _hostCtrl.text = bleIp;
+    }
     setState(() {
       _loading = true;
       _statusMsg = null;
@@ -1442,41 +1068,45 @@ class _AlbumTabState extends State<AlbumTab> {
     try {
       final snap = await _api.list();
       if (mounted) setState(() => _snap = snap);
-    } catch (e) {
-      if (mounted) setState(() => _statusMsg = '连接设备失败：$e');
+    } catch (_) {
+      if (mounted) setState(() => _statusMsg = '请确保手机与墨水屏连接同一 Wi-Fi');
     } finally {
       if (mounted) setState(() => _loading = false);
     }
   }
 
-  Future<void> _addPhoto() async {
+  Future<void> _batchAddPhotos() async {
     final picker = ImagePicker();
-    final x = await picker.pickImage(source: ImageSource.gallery);
-    if (x == null) return;
+    final picked = await picker.pickMultiImage();
+    if (picked.isEmpty) return;
+
     setState(() {
       _loading = true;
-      _statusMsg = '正在渲染照片（6色快速存入，支持按键1秒预览）...';
+      _statusMsg = '已选 ${picked.length} 张照片，自动使用 Wi-Fi 批量传输...';
     });
     try {
-      final bytes = await x.readAsBytes();
-      final res = await InkFramePipeline.renderAsync(
-        bytes,
-        const InkFrameRenderOptions(
-          colorMode: InkFrameColorMode.otp6,
-          preset: InkFrameTonePreset.portrait,
-        ),
-      );
-      await _api.saveAndDisplay(
-        name: x.name.split('.').first,
-        passes: res.passes,
-        speed: 1,
-        onProgress: (m) {
-          if (mounted) setState(() => _statusMsg = m);
-        },
-      );
+      for (var idx = 0; idx < picked.length; idx++) {
+        final x = picked[idx];
+        if (mounted) {
+          setState(() => _statusMsg = '正在处理第 ${idx + 1}/${picked.length} 张...');
+        }
+        final bytes = await x.readAsBytes();
+        final res = await InkFramePipeline.renderAsync(
+          bytes,
+          const InkFrameRenderOptions(colorMode: InkFrameColorMode.lut30),
+        );
+        await _api.saveAndDisplay(
+          name: x.name.split('.').first,
+          passes: res.passes,
+          speed: 1,
+          onProgress: (m) {
+            if (mounted) setState(() => _statusMsg = '[${idx + 1}/${picked.length}] $m');
+          },
+        );
+      }
       await _refresh();
     } catch (e) {
-      if (mounted) setState(() => _statusMsg = '写入失败：$e');
+      if (mounted) setState(() => _statusMsg = '写入中断：$e');
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -1485,7 +1115,7 @@ class _AlbumTabState extends State<AlbumTab> {
   Future<void> _show(AlbumItem it, {bool preview = false}) async {
     setState(() {
       _loading = true;
-      _statusMsg = preview ? '正在 1s 黑白预览「${it.name}」...' : '正在全彩刷新「${it.name}」...';
+      _statusMsg = preview ? '正在 1.5s 黑白预览「${it.name}」...' : '正在全彩刷新「${it.name}」...';
     });
     try {
       await _api.show(it.id, preview: preview);
@@ -1515,16 +1145,16 @@ class _AlbumTabState extends State<AlbumTab> {
     final snap = _snap;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('设备相册'),
+        title: const Text('设备相册', style: TextStyle(fontWeight: FontWeight.w600)),
         actions: [
           IconButton(
             icon: const Icon(Icons.refresh),
             onPressed: _loading ? null : _refresh,
           ),
           FilledButton.icon(
-            onPressed: _loading ? null : _addPhoto,
+            onPressed: _loading ? null : _batchAddPhotos,
             icon: const Icon(Icons.add_photo_alternate_outlined, size: 18),
-            label: const Text('存入'),
+            label: const Text('批量存入'),
           ),
           const SizedBox(width: 12),
         ],
@@ -1532,42 +1162,28 @@ class _AlbumTabState extends State<AlbumTab> {
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  controller: _hostCtrl,
-                  decoration: const InputDecoration(
-                    labelText: '设备 IP（同一 Wi-Fi）',
-                    isDense: true,
-                    border: OutlineInputBorder(),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              OutlinedButton(
-                onPressed: _loading ? null : _refresh,
-                child: const Text('刷新'),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
           if (snap != null)
             Card(
               child: Padding(
-                padding: const EdgeInsets.all(12),
+                padding: const EdgeInsets.all(14),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      '已存 ${snap.items.length} 张 · 已用 ${snap.usedKb} KB / ${snap.totalKb} KB',
-                      style: const TextStyle(fontWeight: FontWeight.w600),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text('已存 ${snap.items.length} 张照片',
+                            style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 15)),
+                        Text('${snap.usedKb} / ${snap.totalKb} KB',
+                            style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant)),
+                      ],
                     ),
-                    const SizedBox(height: 6),
+                    const SizedBox(height: 8),
                     LinearProgressIndicator(
                       value: snap.totalKb > 0 ? (snap.usedKb / snap.totalKb).clamp(0.0, 1.0) : 0,
+                      borderRadius: BorderRadius.circular(4),
                     ),
-                    const SizedBox(height: 6),
+                    const SizedBox(height: 8),
                     Text(
                       '短按机身 BOOT 键可 1.5s 黑白预览切图，停手 3 秒自动全彩刷新',
                       style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
@@ -1577,31 +1193,36 @@ class _AlbumTabState extends State<AlbumTab> {
               ),
             ),
           if (_statusMsg != null) ...[
-            const SizedBox(height: 8),
-            Text(_statusMsg!, style: TextStyle(color: cs.primary, fontSize: 13)),
+            const SizedBox(height: 10),
+            if (_loading) const LinearProgressIndicator(),
+            if (_loading) const SizedBox(height: 6),
+            Text(_statusMsg!,
+                textAlign: TextAlign.center,
+                style: TextStyle(color: cs.primary, fontSize: 13)),
           ],
           const SizedBox(height: 12),
           if (snap != null && snap.items.isEmpty)
             const Padding(
-              padding: EdgeInsets.symmetric(vertical: 40),
-              child: Center(child: Text('设备相册为空，点右上角「存入」添加照片')),
+              padding: EdgeInsets.symmetric(vertical: 48),
+              child: Center(child: Text('设备相册为空，点右上角「批量存入」添加照片')),
             ),
           if (snap != null)
             for (final it in snap.items)
               Card(
+                margin: const EdgeInsets.only(bottom: 10),
                 child: ListTile(
                   leading: Icon(
                     it.id == snap.activeId ? Icons.check_circle : Icons.image_outlined,
                     color: it.id == snap.activeId ? cs.primary : null,
                   ),
-                  title: Text(it.name),
-                  subtitle: Text('${it.passes == 1 ? "6色" : "${it.passes} Pass"} · ${it.sizeKb} KB'),
+                  title: Text(it.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  subtitle: Text('${it.sizeKb} KB'),
                   trailing: Wrap(
                     spacing: 4,
                     children: [
                       TextButton(
                         onPressed: _loading ? null : () => _show(it, preview: true),
-                        child: const Text('1s预览'),
+                        child: const Text('预览'),
                       ),
                       FilledButton.tonal(
                         onPressed: _loading ? null : () => _show(it, preview: false),

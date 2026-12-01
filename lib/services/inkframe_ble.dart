@@ -687,9 +687,12 @@ class InkFrameBleClient extends ChangeNotifier {
 
         final fnv = InkFramePipeline.fnv1aHex(frameBytes);
         Uint8List wireBytes = frameBytes;
+        final int wirePass = fastMono
+            ? 4
+            : (effectivePasses.length == 2 && passIdx == 1 ? 5 : passIdx);
         final beginCmd = <String, dynamic>{
           'cmd': 'begin',
-          'pass': fastMono ? 4 : passIdx,
+          'pass': wirePass,
           'bytes': frameBytes.length,
           'fnv': fnv,
         };
