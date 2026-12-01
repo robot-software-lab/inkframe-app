@@ -1,14 +1,254 @@
 #!/usr/bin/env python3
 """
-Bootstrap Flutter Android & iOS platform directories and configure BLE 5.0 + Photo permissions.
+Bootstrap Flutter Android & iOS platform directories and configure:
+- BLE 5.0 + Photo + Local Network permissions
+- Native Wi-Fi hotspot join bridge:
+    * Android 10+ (API 29+): WifiNetworkSpecifier + ConnectivityManager.bindProcessToNetwork
+    * iOS 11+: NEHotspotConfigurationManager (auto-falls back cleanly when signed with free Apple ID;
+      set env INKFRAME_IOS_HOTSPOT_ENTITLEMENT=1 when building with a paid Apple Developer account)
 Safe to run locally or in GitHub Actions (idempotent).
 """
+import os
 import re
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+ANDROID_MAIN_ACTIVITY_TMPL = """package {package}
+
+import android.content.Context
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.WifiNetworkSpecifier
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
+
+class MainActivity : FlutterActivity() {{
+    private val channelName = "com.robotsoftwarelab.inkframe/hotspot"
+    private var hotspotCallback: ConnectivityManager.NetworkCallback? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {{
+        super.configureFlutterEngine(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
+            .setMethodCallHandler {{ call, result ->
+                when (call.method) {{
+                    "joinHotspot" -> {{
+                        val ssid = call.argument<String>("ssid") ?: ""
+                        val password = call.argument<String>("password")
+                        joinHotspot(ssid, password, result)
+                    }}
+                    "leaveHotspot" -> {{
+                        leaveHotspotInternal()
+                        result.success(null)
+                    }}
+                    "openWifiSettings" -> {{
+                        try {{
+                            val intent = Intent(Settings.ACTION_WIFI_SETTINGS).apply {{
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }}
+                            startActivity(intent)
+                        }} catch (_: Exception) {{
+                        }}
+                        result.success(null)
+                    }}
+                    else -> result.notImplemented()
+                }}
+            }}
+    }}
+
+    private fun joinHotspot(ssid: String, password: String?, result: MethodChannel.Result) {{
+        if (ssid.isEmpty()) {{
+            result.success(mapOf("status" to "failed", "message" to "empty ssid"))
+            return
+        }}
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {{
+            result.success(mapOf("status" to "unsupported", "message" to "Android 10+ required"))
+            return
+        }}
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        leaveHotspotInternal()
+
+        val specBuilder = WifiNetworkSpecifier.Builder().setSsid(ssid)
+        if (!password.isNullOrEmpty()) {{
+            specBuilder.setWpa2Passphrase(password)
+        }}
+        val req = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .setNetworkSpecifier(specBuilder.build())
+            .build()
+
+        var replied = false
+        val cb = object : ConnectivityManager.NetworkCallback() {{
+            override fun onAvailable(network: Network) {{
+                cm.bindProcessToNetwork(network)
+                mainHandler.post {{
+                    if (!replied) {{
+                        replied = true
+                        result.success(mapOf("status" to "connected"))
+                    }}
+                }}
+            }}
+
+            override fun onUnavailable() {{
+                mainHandler.post {{
+                    if (!replied) {{
+                        replied = true
+                        result.success(mapOf("status" to "cancelled", "message" to "用户取消或热点不可用"))
+                    }}
+                }}
+            }}
+
+            override fun onLost(network: Network) {{
+                cm.bindProcessToNetwork(null)
+            }}
+        }}
+        hotspotCallback = cb
+        try {{
+            cm.requestNetwork(req, cb)
+        }} catch (e: Exception) {{
+            hotspotCallback = null
+            if (!replied) {{
+                replied = true
+                result.success(mapOf("status" to "failed", "message" to (e.message ?: "requestNetwork failed")))
+            }}
+        }}
+    }}
+
+    private fun leaveHotspotInternal() {{
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        try {{
+            cm.bindProcessToNetwork(null)
+        }} catch (_: Exception) {{
+        }}
+        hotspotCallback?.let {{ cb ->
+            try {{
+                cm.unregisterNetworkCallback(cb)
+            }} catch (_: Exception) {{
+            }}
+        }}
+        hotspotCallback = null
+    }}
+
+    override fun onDestroy() {{
+        leaveHotspotInternal()
+        super.onDestroy()
+    }}
+}}
+"""
+
+
+IOS_APP_DELEGATE_SWIFT = """import Flutter
+import UIKit
+import NetworkExtension
+
+@main
+@objc class AppDelegate: FlutterAppDelegate {
+  private let hotspotChannelName = "com.robotsoftwarelab.inkframe/hotspot"
+
+  override func application(
+    _ application: UIApplication,
+    didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
+  ) -> Bool {
+    GeneratedPluginRegistrant.register(with: self)
+    if let controller = window?.rootViewController as? FlutterViewController {
+      let channel = FlutterMethodChannel(
+        name: hotspotChannelName,
+        binaryMessenger: controller.binaryMessenger
+      )
+      channel.setMethodCallHandler { [weak self] call, result in
+        switch call.method {
+        case "joinHotspot":
+          let args = call.arguments as? [String: Any]
+          let ssid = args?["ssid"] as? String ?? ""
+          let password = args?["password"] as? String
+          self?.joinHotspot(ssid: ssid, password: password, result: result)
+        case "leaveHotspot":
+          let args = call.arguments as? [String: Any]
+          let ssid = args?["ssid"] as? String ?? ""
+          if !ssid.isEmpty {
+            NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
+          }
+          result(nil)
+        case "openWifiSettings":
+          DispatchQueue.main.async {
+            if let url = URL(string: UIApplication.openSettingsURLString) {
+              UIApplication.shared.open(url, options: [:], completionHandler: nil)
+            }
+          }
+          result(nil)
+        default:
+          result(FlutterMethodNotImplemented)
+        }
+      }
+    }
+    return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  private func joinHotspot(ssid: String, password: String?, result: @escaping FlutterResult) {
+    guard !ssid.isEmpty else {
+      result(["status": "failed", "message": "empty ssid"])
+      return
+    }
+    let config: NEHotspotConfiguration
+    if let pw = password, !pw.isEmpty {
+      config = NEHotspotConfiguration(ssid: ssid, passphrase: pw, isWEP: false)
+    } else {
+      config = NEHotspotConfiguration(ssid: ssid)
+    }
+    config.joinOnce = true
+
+    NEHotspotConfigurationManager.shared.apply(config) { error in
+      DispatchQueue.main.async {
+        guard let err = error as NSError? else {
+          result(["status": "connected"])
+          return
+        }
+        if err.domain == NEHotspotConfigurationErrorDomain {
+          switch err.code {
+          case NEHotspotConfigurationError.alreadyAssociated.rawValue:
+            result(["status": "connected"])
+          case NEHotspotConfigurationError.userDenied.rawValue:
+            result(["status": "cancelled", "message": "用户取消连接"])
+          case NEHotspotConfigurationError.internal.rawValue,
+               NEHotspotConfigurationError.invalid.rawValue,
+               NEHotspotConfigurationError.unknown.rawValue:
+            // Missing paid com.apple.developer.networking.HotspotConfiguration entitlement
+            result(["status": "unsupported", "message": err.localizedDescription])
+          default:
+            result(["status": "failed", "message": err.localizedDescription])
+          }
+        } else {
+          result(["status": "unsupported", "message": err.localizedDescription])
+        }
+      }
+    }
+  }
+}
+"""
+
+
+IOS_HOTSPOT_ENTITLEMENTS = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+\t<key>com.apple.developer.networking.HotspotConfiguration</key>
+\t<true/>
+</dict>
+</plist>
+"""
 
 
 def run(cmd):
@@ -20,12 +260,15 @@ def patch_android():
     manifest = ROOT / "android/app/src/main/AndroidManifest.xml"
     if manifest.exists():
         txt = manifest.read_text(encoding="utf-8")
-        # Set app display label
         txt = re.sub(r'android:label="[^"]*"', 'android:label="InkFrame"', txt, count=1)
 
         perms = """
-    <!-- InkFrame Network (Wi-Fi HTTP OTA) & BLE 5.0 permissions (Android 12+ and legacy <= 11) -->
+    <!-- InkFrame Network (Wi-Fi HTTP + Hotspot Specifier) & BLE 5.0 permissions -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
@@ -35,12 +278,21 @@ def patch_android():
 """
         if "android.permission.BLUETOOTH_SCAN" not in txt:
             txt = txt.replace("<application", perms + "\n    <application", 1)
+        elif "android.permission.CHANGE_NETWORK_STATE" not in txt:
+            txt = txt.replace(
+                '<uses-permission android:name="android.permission.INTERNET" />',
+                '<uses-permission android:name="android.permission.INTERNET" />\n'
+                '    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />\n'
+                '    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />\n'
+                '    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />\n'
+                '    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />',
+                1,
+            )
         if 'usesCleartextTraffic' not in txt:
             txt = txt.replace("<application", '<application android:usesCleartextTraffic="true"', 1)
         manifest.write_text(txt, encoding="utf-8")
         print("Patched", manifest)
 
-    # Ensure minSdk >= 23 for flutter_blue_plus & modern Android BLE
     for gradle_rel in ("android/app/build.gradle.kts", "android/app/build.gradle"):
         gp = ROOT / gradle_rel
         if gp.exists():
@@ -49,6 +301,16 @@ def patch_android():
             g = re.sub(r"minSdkVersion\s+flutter\.minSdkVersion", "minSdkVersion 23", g)
             gp.write_text(g, encoding="utf-8")
             print("Patched", gp)
+
+    kt_root = ROOT / "android/app/src/main/kotlin"
+    if kt_root.exists():
+        matches = list(kt_root.rglob("MainActivity.kt"))
+        for ma in matches:
+            orig = ma.read_text(encoding="utf-8")
+            m = re.search(r"^\s*package\s+([A-Za-z0-9_.]+)", orig, re.M)
+            pkg = m.group(1) if m else "com.robotsoftwarelab.inkframe_app"
+            ma.write_text(ANDROID_MAIN_ACTIVITY_TMPL.format(package=pkg), encoding="utf-8")
+            print("Patched", ma)
 
 
 def patch_ios():
@@ -67,7 +329,7 @@ def patch_ios():
 \t<key>NSPhotoLibraryUsageDescription</key>
 \t<string>用于从相册选择照片并发送到 InkFrame 墨水屏</string>
 \t<key>NSLocalNetworkUsageDescription</key>
-\t<string>用于通过局域网 Wi-Fi 高速无线升级 InkFrame 固件</string>
+\t<string>用于通过局域网或设备热点高速传输图片与固件</string>
 \t<key>NSAppTransportSecurity</key>
 \t<dict>
 \t\t<key>NSAllowsLocalNetworking</key>
@@ -87,8 +349,17 @@ def patch_ios():
         podfile.write_text(pf, encoding="utf-8")
         print("Patched", podfile)
 
-    # Link private Rust static library libinkframe_color_core.a into Runner and
-    # preserve ONLY the 3 C ABI FFI entry points for DynamicLibrary.process().
+    app_delegate = ROOT / "ios/Runner/AppDelegate.swift"
+    if app_delegate.exists():
+        app_delegate.write_text(IOS_APP_DELEGATE_SWIFT, encoding="utf-8")
+        print("Patched", app_delegate)
+
+    enable_entitlement = os.environ.get("INKFRAME_IOS_HOTSPOT_ENTITLEMENT", "").strip() == "1"
+    if enable_entitlement:
+        ent = ROOT / "ios/Runner/Runner.entitlements"
+        ent.write_text(IOS_HOTSPOT_ENTITLEMENTS, encoding="utf-8")
+        print("Wrote paid HotspotConfiguration entitlement:", ent)
+
     for xcconfig_rel in ("ios/Flutter/Release.xcconfig", "ios/Flutter/Debug.xcconfig", "ios/Flutter/Profile.xcconfig"):
         xp = ROOT / xcconfig_rel
         if xp.exists():
@@ -100,8 +371,10 @@ def patch_ios():
                     "-Wl,-u,_inkframe_render_frame -Wl,-u,_inkframe_ble_verify_auth -Wl,-u,_inkframe_ble_crypt_pass\n"
                     "STRIP_STYLE = non-global\n"
                 )
-                xp.write_text(xt, encoding="utf-8")
-                print("Patched", xp)
+            if enable_entitlement and "CODE_SIGN_ENTITLEMENTS" not in xt:
+                xt += "CODE_SIGN_ENTITLEMENTS = Runner/Runner.entitlements\n"
+            xp.write_text(xt, encoding="utf-8")
+            print("Patched", xp)
 
 
 def main():
@@ -117,7 +390,6 @@ def main():
         patch_android()
     if "ios" in platforms:
         patch_ios()
-    # Remove default template widget_test.dart referencing MyApp
     stale_test = ROOT / "test/widget_test.dart"
     if stale_test.exists():
         stale_test.unlink()

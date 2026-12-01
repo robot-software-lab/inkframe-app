@@ -5,6 +5,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:url_launcher/url_launcher.dart';
+import 'services/hotspot_bridge.dart';
 import 'services/inkframe_ble.dart';
 import 'services/inkframe_album_http.dart';
 import 'services/inkframe_pipeline.dart';
@@ -171,36 +172,24 @@ class _PhotoTransferTabState extends State<PhotoTransferTab> {
     if (r == null) return;
     final ble = widget.ble;
 
-    // Estimate actual BLE wire size (after RLE) @ 35 KB/s
-    int estWireBytes = 0;
-    for (final p in r.passes) {
-      final comp = InkFramePipeline.rleEncode(p);
-      estWireBytes += comp.length < p.length ? comp.length : p.length;
-    }
-    final estSec = InkFrameAlbumHttp.estimateBleSeconds(estWireBytes);
-    final needWifi = saveToAlbum || estSec > InkFrameAlbumHttp.wifiThresholdSec;
-
-    if (!needWifi) {
+    // Default single-photo display uses direct Bluetooth 5.0 (zero hotspot switching, Wi-Fi stays OFF)
+    if (!saveToAlbum) {
       if (!ble.isConnected) {
         if (mounted) setState(() => _statusMsg = '请先点右上角连接设备蓝牙');
         return;
       }
       if (mounted) {
-        setState(() => _statusMsg =
-            '蓝牙直传中（约 ${(estWireBytes / 1024).round()} KB，预计 ${estSec.toStringAsFixed(1)}s）...');
+        setState(() => _statusMsg = '蓝牙传输中...');
       }
       ble.sendPasses(r.passes, speed: 1);
       return;
     }
 
-    // > 5s or saving to album: DJI / Toast ultra-low-power Wi-Fi-on-demand flow!
-    // 1) Wake device SoftAP (InkFrame-E6 @ 192.168.4.1) via BLE
-    // 2) Auto-poll 192.168.4.1 until phone connects
-    // 3) Transfer fast over Wi-Fi, then auto turn OFF device Wi-Fi to save battery
+    // Saving to device SD album: wake device SoftAP (InkFrame-E6 @ 192.168.4.1) via BLE,
+    // attempt native OS hotspot confirmation popup (Android WifiNetworkSpecifier / iOS NEHotspotConfiguration),
+    // auto-fallback to guided settings card if unsigned/free Apple ID, then turn OFF device Wi-Fi immediately.
     final http = InkFrameAlbumHttp('192.168.4.1');
-    bool reachable = await http.isReachable();
-
-    if (!reachable) {
+    if (!await http.isReachable()) {
       if (!ble.isConnected) {
         if (mounted) setState(() => _statusMsg = '请先点右上角连接设备蓝牙');
         return;
@@ -211,55 +200,38 @@ class _PhotoTransferTabState extends State<PhotoTransferTab> {
       final res = await showDialog<String>(
         context: context,
         barrierDismissible: false,
-        builder: (ctx) => _ApAutoConnectDialog(
-          reason: saveToAlbum
-              ? '存入设备相册需要开启高速 Wi-Fi 通道'
-              : '数据约 ${(estWireBytes / 1024).round()} KB（蓝牙预计 ${estSec.toStringAsFixed(1)}s > 5s）',
-          allowBleFallback: !saveToAlbum,
+        builder: (ctx) => const _ApAutoConnectDialog(
+          reason: '存入设备相册需要临时连接设备高速热点',
+          allowBleFallback: false,
         ),
       );
-      if (res == 'ble' && !saveToAlbum) {
-        ble.disableWiFi();
-        ble.sendPasses(r.passes, speed: 1);
-        return;
-      }
       if (res != 'wifi') {
         ble.disableWiFi();
+        await HotspotBridge.leaveHotspot('InkFrame-E6');
         if (mounted) setState(() => _statusMsg = '已取消，设备 Wi-Fi 已关闭');
         return;
       }
-      reachable = true;
     }
 
     setState(() => _wifiSending = true);
     try {
-      if (saveToAlbum) {
-        await http.saveAndDisplay(
-          name: _photoName,
-          passes: r.passes,
-          speed: 1,
-          onProgress: (m) {
-            if (mounted) setState(() => _statusMsg = m);
-          },
-        );
-      } else {
-        await http.displayNow(
-          passes: r.passes,
-          speed: 1,
-          onProgress: (m) {
-            if (mounted) setState(() => _statusMsg = m);
-          },
-        );
-      }
-      // Auto turn OFF device Wi-Fi immediately after transfer for max battery life
+      await http.saveAndDisplay(
+        name: _photoName,
+        passes: r.passes,
+        speed: 1,
+        onProgress: (m) {
+          if (mounted) setState(() => _statusMsg = m);
+        },
+      );
+      // Auto turn OFF device Wi-Fi & leave temporary hotspot immediately for max battery life
       await http.turnOffWifi();
       if (ble.isConnected) ble.disableWiFi();
+      await HotspotBridge.leaveHotspot('InkFrame-E6');
       if (mounted) {
-        setState(() => _statusMsg = saveToAlbum
-            ? '已存入设备相册（已自动关闭设备 Wi-Fi 省电）'
-            : '刷新完成（已自动关闭设备 Wi-Fi 省电）');
+        setState(() => _statusMsg = '已存入设备相册（已自动关闭设备 Wi-Fi 省电）');
       }
     } catch (e) {
+      await HotspotBridge.leaveHotspot('InkFrame-E6');
       if (mounted) setState(() => _statusMsg = 'Wi-Fi 传输失败：$e');
     } finally {
       if (mounted) setState(() => _wifiSending = false);
@@ -1143,6 +1115,7 @@ class _AlbumTabState extends State<AlbumTab> {
       final snap = await _api.list();
       await _api.turnOffWifi();
       if (widget.ble.isConnected) widget.ble.disableWiFi();
+      await HotspotBridge.leaveHotspot('InkFrame-E6');
       if (mounted) {
         setState(() {
           _snap = snap;
@@ -1150,6 +1123,7 @@ class _AlbumTabState extends State<AlbumTab> {
         });
       }
     } catch (e) {
+      await HotspotBridge.leaveHotspot('InkFrame-E6');
       if (mounted) setState(() => _statusMsg = '写入中断：$e');
     } finally {
       if (mounted) setState(() => _loading = false);
@@ -1216,10 +1190,14 @@ class _AlbumTabState extends State<AlbumTab> {
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        Text('已存 ${snap.items.length} 张照片',
-                            style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 15)),
-                        Text('${snap.usedKb} / ${snap.totalKb} KB',
-                            style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant)),
+                        Text(
+                          '${snap.storage == 'sd' ? 'SD 卡' : '机身存储'} · 已存 ${snap.items.length}/${snap.maxSlots} 张',
+                          style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
+                        ),
+                        Text(
+                          '${AlbumSnapshot.formatKb(snap.usedKb)} / ${AlbumSnapshot.formatKb(snap.totalKb)}',
+                          style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                        ),
                       ],
                     ),
                     const SizedBox(height: 8),
@@ -1287,7 +1265,10 @@ class _AlbumTabState extends State<AlbumTab> {
 }
 
 
-// Auto-polling dialog for DJI / Insta360 Toast style on-demand SoftAP Wi-Fi transfer
+// Auto-connecting dialog for DJI / Insta360 style on-demand SoftAP Wi-Fi transfer:
+// 1) Immediately invokes native OS hotspot confirmation popup (Android WifiNetworkSpecifier / iOS NEHotspotConfiguration)
+// 2) On free Apple ID sideload (no HotspotConfiguration entitlement), automatically shows manual Wi-Fi card + Settings shortcut
+// 3) Polls 192.168.4.1 every 1s and auto-proceeds the instant connection succeeds
 class _ApAutoConnectDialog extends StatefulWidget {
   const _ApAutoConnectDialog({
     required this.reason,
@@ -1302,18 +1283,50 @@ class _ApAutoConnectDialog extends StatefulWidget {
 }
 
 class _ApAutoConnectDialogState extends State<_ApAutoConnectDialog> {
+  static const String _apSsid = 'InkFrame-E6';
   bool _disposed = false;
+  bool _nativePending = true;
+  bool _needsManual = false;
+  String _hint = '正在拉起系统热点确认弹窗…';
 
   @override
   void initState() {
     super.initState();
-    _poll();
+    _startFlow();
   }
 
   @override
   void dispose() {
     _disposed = true;
     super.dispose();
+  }
+
+  Future<void> _startFlow() async {
+    // Give ESP32 SoftAP ~800ms to start beaconing before triggering OS join popup
+    await Future<void>.delayed(const Duration(milliseconds: 800));
+    if (_disposed || !mounted) return;
+
+    // Start background reachability polling in parallel
+    _poll();
+
+    final res = await HotspotBridge.joinHotspot(_apSsid);
+    if (_disposed || !mounted) return;
+
+    if (res.status == HotspotJoinStatus.connected) {
+      setState(() {
+        _nativePending = false;
+        _hint = '已连接 $_apSsid，正在握手…';
+      });
+    } else if (res.status == HotspotJoinStatus.cancelled) {
+      Navigator.pop(context, 'cancel');
+    } else {
+      // Free Apple ID sideload (unsupported) or older OS: show guided Settings fallback
+      setState(() {
+        _nativePending = false;
+        _needsManual = true;
+        _hint = '请点下方「去设置连接」选择 $_apSsid，切回 App 自动开始传输';
+      });
+    }
   }
 
   Future<void> _poll() async {
@@ -1330,7 +1343,7 @@ class _ApAutoConnectDialogState extends State<_ApAutoConnectDialog> {
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
-      title: const Text('请连接设备热点 Wi-Fi'),
+      title: Text(_needsManual ? '请连接设备热点 Wi-Fi' : '正在连接设备热点'),
       content: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -1347,26 +1360,31 @@ class _ApAutoConnectDialogState extends State<_ApAutoConnectDialog> {
             child: const Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('热点名称：InkFrame-E6', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 15)),
+                Text('热点名称：$_apSsid',
+                    style: TextStyle(fontWeight: FontWeight.w700, fontSize: 15)),
                 SizedBox(height: 4),
                 Text('密码：无密码（直接点击连接）', style: TextStyle(fontSize: 13)),
               ],
             ),
           ),
           const SizedBox(height: 12),
-          const Row(
+          Row(
             children: [
-              SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)),
-              SizedBox(width: 10),
+              const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)),
+              const SizedBox(width: 10),
               Expanded(
-                child: Text('切回本 App 后将自动开始极速传输，传完自动关闭热点省电…',
-                    style: TextStyle(fontSize: 12)),
+                child: Text(_hint, style: const TextStyle(fontSize: 12)),
               ),
             ],
           ),
         ],
       ),
       actions: [
+        if (_needsManual && !_nativePending)
+          FilledButton.tonal(
+            onPressed: () => HotspotBridge.openWifiSettings(),
+            child: const Text('去设置连接'),
+          ),
         if (widget.allowBleFallback)
           TextButton(
             onPressed: () => Navigator.pop(context, 'ble'),

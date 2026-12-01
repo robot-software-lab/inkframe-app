@@ -32,12 +32,26 @@ class AlbumSnapshot {
     required this.usedKb,
     required this.totalKb,
     required this.items,
+    this.storage = 'flash',
+    this.maxSlots = 16,
   });
 
   final int activeId;
   final int usedKb;
   final int totalKb;
   final List<AlbumItem> items;
+  final String storage; // 'sd' or 'flash'
+  final int maxSlots;
+
+  static String formatKb(int kb) {
+    if (kb >= 1024 * 1024) {
+      return '${(kb / (1024 * 1024)).toStringAsFixed(1)} GB';
+    }
+    if (kb >= 1024) {
+      return '${(kb / 1024).toStringAsFixed(1)} MB';
+    }
+    return '$kb KB';
+  }
 }
 
 class InkFrameAlbumHttp {
@@ -112,6 +126,8 @@ class InkFrameAlbumHttp {
       activeId: (j['active_id'] as num?)?.toInt() ?? 0,
       usedKb: (j['used_kb'] as num?)?.toInt() ?? 0,
       totalKb: (j['total_kb'] as num?)?.toInt() ?? 0,
+      storage: (j['storage'] as String?) ?? 'flash',
+      maxSlots: (j['max_slots'] as num?)?.toInt() ?? 16,
       items: raw.map((e) => AlbumItem.fromJson(e as Map<String, dynamic>)).toList(),
     );
   }
