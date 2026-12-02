@@ -122,18 +122,18 @@ class _PhotoTransferTabState extends State<PhotoTransferTab> {
   bool _showOriginal = false;
   bool _coverFit = false;
   int _rotation = 0;
-  bool _wifiSending = false;
-  String? _statusMsg;
+  String? _localError;
 
   Future<void> _pickPhoto() async {
     final picked = await _picker.pickImage(source: ImageSource.gallery);
     if (picked == null) return;
     final bytes = await picked.readAsBytes();
+    widget.ble.resetTransferUi();
     setState(() {
       _sourceBytes = bytes;
       _photoName = picked.name.split('.').first;
       _showOriginal = false;
-      _statusMsg = null;
+      _localError = null;
     });
     await _reRender();
   }
@@ -161,113 +161,29 @@ class _PhotoTransferTabState extends State<PhotoTransferTab> {
       if (mounted) {
         setState(() {
           _rendering = false;
-          _statusMsg = '渲染失败：$e';
+          _localError = '照片处理失败，请重试';
         });
       }
     }
   }
 
-  Future<void> _sendNow({bool saveToAlbum = false}) async {
+  Future<void> _sendNow() async {
     final r = _rendered;
     if (r == null) return;
     final ble = widget.ble;
-
-    // Default single-photo display uses direct Bluetooth 5.0 (zero hotspot switching, Wi-Fi stays OFF)
-    if (!saveToAlbum) {
-      if (!ble.isConnected) {
-        if (mounted) setState(() => _statusMsg = '请先点右上角连接设备蓝牙');
-        return;
-      }
-      if (mounted) {
-        setState(() => _statusMsg = '蓝牙传输中...');
-      }
-      ble.sendPasses(r.passes, speed: 1);
+    if (!ble.isConnected) {
+      setState(() => _localError = '请先点击右上角连接相框');
       return;
     }
-
-    // Saving to device SD album:
-    // On fw-v0.10.7+ (bleAlbum == true), save 100% over Bluetooth (zero Wi-Fi switching!), then display.
-    if (ble.isConnected && ble.status?.bleAlbum == true) {
-      setState(() {
-        _wifiSending = true;
-        _statusMsg = '正在通过蓝牙存入设备 SD 卡相册...';
-      });
-      try {
-        final newId = await ble.albumSaveBle(
-          name: _photoName,
-          passes: r.passes,
-          speed: 1,
-          onProgress: (m) {
-            if (mounted) setState(() => _statusMsg = m);
-          },
-        );
-        if (mounted) setState(() => _statusMsg = '已存入 SD 卡相册，正在刷新上屏...');
-        await ble.albumShowBle(newId, preview: false);
-        if (mounted) setState(() => _statusMsg = '已存入设备相册并完成刷新');
-      } catch (e) {
-        if (mounted) setState(() => _statusMsg = '蓝牙存入相册失败：$e');
-      } finally {
-        if (mounted) setState(() => _wifiSending = false);
-      }
-      return;
-    }
-
-    // Legacy firmware (< fw-v0.10.7) fallback: wake device SoftAP via BLE.
-    final http = InkFrameAlbumHttp('192.168.4.1');
-    if (!await http.isReachable()) {
-      if (!ble.isConnected) {
-        if (mounted) setState(() => _statusMsg = '请先点右上角连接设备蓝牙');
-        return;
-      }
-      if (mounted) setState(() => _statusMsg = '正在通过蓝牙唤醒设备 Wi-Fi 热点...');
-      await ble.enterAPMode();
-      if (!mounted) return;
-      final res = await showDialog<String>(
-        context: context,
-        barrierDismissible: false,
-        builder: (ctx) => const _ApAutoConnectDialog(
-          reason: '存入设备相册需要临时连接设备高速热点',
-          allowBleFallback: false,
-        ),
-      );
-      if (res != 'wifi') {
-        ble.disableWiFi();
-        await HotspotBridge.leaveHotspot('InkFrame-E6');
-        if (mounted) setState(() => _statusMsg = '已取消，设备 Wi-Fi 已关闭');
-        return;
-      }
-    }
-
-    setState(() => _wifiSending = true);
-    try {
-      await http.saveAndDisplay(
-        name: _photoName,
-        passes: r.passes,
-        speed: 1,
-        onProgress: (m) {
-          if (mounted) setState(() => _statusMsg = m);
-        },
-      );
-      // Auto turn OFF device Wi-Fi & leave temporary hotspot immediately for max battery life
-      await http.turnOffWifi();
-      if (ble.isConnected) ble.disableWiFi();
-      await HotspotBridge.leaveHotspot('InkFrame-E6');
-      if (mounted) {
-        setState(() => _statusMsg = '已存入设备相册（已自动关闭设备 Wi-Fi 省电）');
-      }
-    } catch (e) {
-      await HotspotBridge.leaveHotspot('InkFrame-E6');
-      if (mounted) setState(() => _statusMsg = 'Wi-Fi 传输失败：$e');
-    } finally {
-      if (mounted) setState(() => _wifiSending = false);
-    }
+    setState(() => _localError = null);
+    await ble.sendPasses(r.passes, speed: 1, photoName: _photoName);
   }
 
   @override
   Widget build(BuildContext context) {
     final ble = widget.ble;
     final cs = Theme.of(context).colorScheme;
-    final busy = _rendering || _wifiSending || ble.isBusy;
+    final busy = _rendering || ble.isBusy;
 
     return Scaffold(
       appBar: AppBar(
@@ -409,56 +325,102 @@ class _PhotoTransferTabState extends State<PhotoTransferTab> {
           ),
           const SizedBox(height: 18),
 
-          // Status / BLE progress feedback
+          // Friendly unified transfer status card (single source of truth from BLE state)
           if (ble.isBusy) ...[
-            LinearProgressIndicator(value: ble.uploadProgress > 0 ? ble.uploadProgress : null),
-            const SizedBox(height: 6),
-            Text(ble.transferDetail,
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              decoration: BoxDecoration(
+                color: cs.primaryContainer.withValues(alpha: 0.45),
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Column(
+                children: [
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(4),
+                    child: LinearProgressIndicator(
+                      value: ble.uploadProgress > 0 ? ble.uploadProgress.clamp(0.0, 1.0) : null,
+                      minHeight: 6,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    ble.transferDetail.isNotEmpty ? ble.transferDetail : '正在发送到相框…',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: cs.onSurface),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 14),
+          ] else if (ble.transferPhase == BleTransferPhase.done && ble.transferDetail.isNotEmpty) ...[
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              decoration: BoxDecoration(
+                color: Colors.green.withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  const Icon(Icons.check_circle_rounded, color: Colors.green, size: 18),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      ble.transferDetail,
+                      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: Colors.green),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 14),
+          ] else if (ble.transferPhase == BleTransferPhase.failed && ble.transferDetail.isNotEmpty) ...[
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              decoration: BoxDecoration(
+                color: cs.errorContainer.withValues(alpha: 0.55),
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(Icons.error_outline_rounded, color: cs.error, size: 18),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      ble.transferDetail,
+                      style: TextStyle(fontSize: 13, color: cs.error),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 14),
+          ] else if (_localError != null) ...[
+            Text(_localError!,
                 textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 13, color: cs.primary)),
-            const SizedBox(height: 12),
-          ] else if (_statusMsg != null) ...[
-            if (_wifiSending) const LinearProgressIndicator(),
-            if (_wifiSending) const SizedBox(height: 6),
-            Text(_statusMsg!,
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 13, color: cs.primary)),
+                style: TextStyle(fontSize: 13, color: cs.error)),
             const SizedBox(height: 12),
           ],
 
-          // Primary consumer actions
-          Row(
-            children: [
-              Expanded(
-                flex: 3,
-                child: FilledButton.icon(
-                  onPressed: (_rendered != null && !busy)
-                      ? () => _sendNow(saveToAlbum: false)
-                      : null,
-                  icon: const Icon(Icons.bolt),
-                  label: const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 14),
-                    child: Text('立刻上屏',
-                        style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
-                  ),
-                ),
+          // Single clean consumer CTA (auto-caches up to 20 recent photos on device)
+          SizedBox(
+            width: double.infinity,
+            child: FilledButton.icon(
+              onPressed: (_rendered != null && !busy) ? _sendNow : null,
+              icon: const Icon(Icons.send_rounded, size: 20),
+              label: const Padding(
+                padding: EdgeInsets.symmetric(vertical: 15),
+                child: Text('发送到相框',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
               ),
-              const SizedBox(width: 10),
-              Expanded(
-                flex: 2,
-                child: FilledButton.tonalIcon(
-                  onPressed: (_rendered != null && !busy)
-                      ? () => _sendNow(saveToAlbum: true)
-                      : null,
-                  icon: const Icon(Icons.collections_bookmark_outlined, size: 18),
-                  label: const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 14),
-                    child: Text('存入相册',
-                        style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
-                  ),
-                ),
-              ),
-            ],
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            '每次发送会自动缓存在相框中（保留最近 20 张）',
+            textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
           ),
         ],
       ),
@@ -1051,10 +1013,13 @@ class AlbumTab extends StatefulWidget {
 }
 
 class _AlbumTabState extends State<AlbumTab> {
-  final _hostCtrl = TextEditingController(text: '192.168.5.241');
   AlbumSnapshot? _snap;
   bool _loading = false;
+  double? _batchProgress;
   String? _statusMsg;
+  bool _statusOk = false;
+  bool _wasBleReady = false;
+  BleTransferPhase _lastPhase = BleTransferPhase.idle;
 
   InkFrameAlbumHttp get _api => InkFrameAlbumHttp('192.168.4.1');
 
@@ -1062,10 +1027,20 @@ class _AlbumTabState extends State<AlbumTab> {
     if (await _api.isReachable()) return true;
     final ble = widget.ble;
     if (!ble.isConnected) {
-      if (mounted) setState(() => _statusMsg = '请先在「传图」页连接设备蓝牙，再管理相册');
+      if (mounted) {
+        setState(() {
+          _statusOk = false;
+          _statusMsg = '请先连接相框后再管理相册';
+        });
+      }
       return false;
     }
-    if (mounted) setState(() => _statusMsg = '正在通过蓝牙唤醒设备热点 InkFrame-E6...');
+    if (mounted) {
+      setState(() {
+        _statusOk = false;
+        _statusMsg = '正在准备高速通道…';
+      });
+    }
     await ble.enterAPMode();
     if (!mounted) return false;
     final res = await showDialog<String>(
@@ -1082,52 +1057,99 @@ class _AlbumTabState extends State<AlbumTab> {
 
   bool get _useBleAlbum => widget.ble.isConnected && widget.ble.status?.bleAlbum == true;
 
+  void _onBleChanged() {
+    if (!mounted) return;
+    final readyNow = _useBleAlbum;
+    final phase = widget.ble.transferPhase;
+    if (readyNow != _wasBleReady) {
+      setState(() {});
+    }
+    // Auto-refresh album list when BLE connects or right after a photo auto-caches on Tab 1
+    if (readyNow && !_loading && !widget.ble.isBusy) {
+      if (!_wasBleReady || (_lastPhase != BleTransferPhase.done && phase == BleTransferPhase.done)) {
+        Future<void>.delayed(const Duration(milliseconds: 250), () {
+          if (mounted && _useBleAlbum && !_loading && !widget.ble.isBusy) {
+            _refresh(silent: true);
+          }
+        });
+      }
+    }
+    _wasBleReady = readyNow;
+    _lastPhase = phase;
+  }
+
   @override
   void initState() {
     super.initState();
+    _wasBleReady = _useBleAlbum;
+    _lastPhase = widget.ble.transferPhase;
+    widget.ble.addListener(_onBleChanged);
     if (_useBleAlbum) {
-      Future<void>.microtask(_refresh);
+      Future<void>.microtask(() => _refresh(silent: true));
     }
   }
 
   @override
   void dispose() {
-    _hostCtrl.dispose();
+    widget.ble.removeListener(_onBleChanged);
     super.dispose();
   }
 
-  Future<void> _refresh() async {
+  Future<void> _refresh({bool silent = false}) async {
     if (_useBleAlbum) {
       setState(() {
         _loading = true;
-        _statusMsg = null;
+        _batchProgress = null;
+        if (!silent) {
+          _statusMsg = null;
+          _statusOk = false;
+        }
       });
       try {
         final snap = await widget.ble.albumListBle();
         if (mounted) setState(() => _snap = snap);
       } catch (e) {
-        if (mounted) setState(() => _statusMsg = '蓝牙读取相册失败：$e');
+        if (mounted && !silent) {
+          setState(() {
+            _statusOk = false;
+            _statusMsg = '读取相册未成功，请点击右上角重试';
+          });
+        }
       } finally {
         if (mounted) setState(() => _loading = false);
       }
       return;
     }
-    if (!await _ensureApReady('读取设备相册需要临时连接设备热点 Wi-Fi')) return;
+    if (!await _ensureApReady('读取设备相册需要临时连接设备热点')) return;
     setState(() {
       _loading = true;
+      _batchProgress = null;
       _statusMsg = null;
+      _statusOk = false;
     });
     try {
       final snap = await _api.list();
       if (mounted) setState(() => _snap = snap);
     } catch (_) {
-      if (mounted) setState(() => _statusMsg = '连接设备热点失败，请确认已连上 InkFrame-E6');
+      if (mounted) {
+        setState(() {
+          _statusOk = false;
+          _statusMsg = '未能连接到相框，请确认连接后重试';
+        });
+      }
     } finally {
       if (mounted) setState(() => _loading = false);
     }
   }
 
   Future<void> _batchAddPhotos() async {
+    if (!widget.ble.isConnected) {
+      setState(() {
+        _statusOk = false;
+        _statusMsg = '请先在「传图」页点击右上角连接相框';
+      });
+      return;
+    }
     final picker = ImagePicker();
     final picked = await picker.pickMultiImage();
     if (picked.isEmpty) return;
@@ -1135,66 +1157,96 @@ class _AlbumTabState extends State<AlbumTab> {
     if (_useBleAlbum) {
       setState(() {
         _loading = true;
-        _statusMsg = '已选 ${picked.length} 张照片，正在通过蓝牙批量存入 SD 卡（全程无需连 Wi-Fi）...';
+        _statusOk = false;
+        _batchProgress = 0.02;
+        _statusMsg = '准备导入 ${picked.length} 张照片…';
       });
       try {
         for (var idx = 0; idx < picked.length; idx++) {
           final x = picked[idx];
           if (mounted) {
-            setState(() => _statusMsg = '正在处理第 ${idx + 1}/${picked.length} 张...');
+            setState(() {
+              _batchProgress = idx / picked.length;
+              _statusMsg = '正在处理第 ${idx + 1} / ${picked.length} 张…';
+            });
           }
           final bytes = await x.readAsBytes();
           final res = await InkFramePipeline.renderAsync(
             bytes,
-            const InkFrameRenderOptions(colorMode: InkFrameColorMode.lut30),
+            const InkFrameRenderOptions(
+              colorMode: InkFrameColorMode.lut30,
+              fitMode: InkFrameFitMode.cover,
+            ),
           );
           await widget.ble.albumSaveBle(
             name: x.name.split('.').first,
             passes: res.passes,
             speed: 1,
-            onProgress: (m) {
-              if (mounted) setState(() => _statusMsg = '[${idx + 1}/${picked.length}] $m');
+            onProgress: (_, sub) {
+              if (mounted) {
+                setState(() {
+                  _batchProgress = ((idx + sub) / picked.length).clamp(0.02, 0.99);
+                  _statusMsg = '正在导入第 ${idx + 1} / ${picked.length} 张…';
+                });
+              }
             },
           );
+          await Future<void>.delayed(const Duration(milliseconds: 120));
         }
         final snap = await widget.ble.albumListBle();
         if (mounted) {
           setState(() {
             _snap = snap;
-            _statusMsg = '全部 ${picked.length} 张已通过蓝牙存入 SD 卡！短按机身 BOOT 键即可切图';
+            _batchProgress = null;
+            _statusOk = true;
+            _statusMsg = '已导入 ${picked.length} 张照片，短按相框按键即可随时翻看';
           });
         }
       } catch (e) {
-        if (mounted) setState(() => _statusMsg = '蓝牙批量存入中断：$e');
+        if (mounted) {
+          setState(() {
+            _batchProgress = null;
+            _statusOk = false;
+            _statusMsg = '导入中途中断，请保持手机靠近相框后重试';
+          });
+        }
       } finally {
         if (mounted) setState(() => _loading = false);
       }
       return;
     }
 
-    if (!await _ensureApReady('批量存入 ${picked.length} 张照片，自动使用高速 Wi-Fi 传输')) return;
+    if (!await _ensureApReady('批量导入 ${picked.length} 张照片需要连接设备热点')) return;
 
     setState(() {
       _loading = true;
-      _statusMsg = '已选 ${picked.length} 张照片，正在通过 Wi-Fi 批量存入...';
+      _statusOk = false;
+      _batchProgress = 0.02;
+      _statusMsg = '正在导入 ${picked.length} 张照片…';
     });
     try {
       for (var idx = 0; idx < picked.length; idx++) {
         final x = picked[idx];
         if (mounted) {
-          setState(() => _statusMsg = '正在处理第 ${idx + 1}/${picked.length} 张...');
+          setState(() {
+            _batchProgress = idx / picked.length;
+            _statusMsg = '正在导入第 ${idx + 1} / ${picked.length} 张…';
+          });
         }
         final bytes = await x.readAsBytes();
         final res = await InkFramePipeline.renderAsync(
           bytes,
-          const InkFrameRenderOptions(colorMode: InkFrameColorMode.lut30),
+          const InkFrameRenderOptions(
+            colorMode: InkFrameColorMode.lut30,
+            fitMode: InkFrameFitMode.cover,
+          ),
         );
         await _api.saveAndDisplay(
           name: x.name.split('.').first,
           passes: res.passes,
           speed: 1,
           onProgress: (m) {
-            if (mounted) setState(() => _statusMsg = '[${idx + 1}/${picked.length}] $m');
+            if (mounted) setState(() => _statusMsg = '正在导入第 ${idx + 1} / ${picked.length} 张…');
           },
         );
       }
@@ -1205,12 +1257,20 @@ class _AlbumTabState extends State<AlbumTab> {
       if (mounted) {
         setState(() {
           _snap = snap;
-          _statusMsg = '全部存入完成（已自动关闭设备 Wi-Fi 省电）';
+          _batchProgress = null;
+          _statusOk = true;
+          _statusMsg = '全部导入完成';
         });
       }
     } catch (e) {
       await HotspotBridge.leaveHotspot('InkFrame-E6');
-      if (mounted) setState(() => _statusMsg = '写入中断：$e');
+      if (mounted) {
+        setState(() {
+          _batchProgress = null;
+          _statusOk = false;
+          _statusMsg = '导入中断，请重试';
+        });
+      }
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -1219,7 +1279,9 @@ class _AlbumTabState extends State<AlbumTab> {
   Future<void> _show(AlbumItem it, {bool preview = false}) async {
     setState(() {
       _loading = true;
-      _statusMsg = preview ? '正在 1.5s 黑白预览「${it.name}」...' : '正在全彩刷新「${it.name}」...';
+      _batchProgress = null;
+      _statusOk = false;
+      _statusMsg = preview ? '正在快速预览「${it.name}」…' : '正在切换到「${it.name}」，请稍候…';
     });
     try {
       if (_useBleAlbum) {
@@ -1227,25 +1289,44 @@ class _AlbumTabState extends State<AlbumTab> {
       } else {
         await _api.show(it.id, preview: preview);
       }
-      await _refresh();
+      if (mounted) {
+        setState(() {
+          _statusOk = true;
+          _statusMsg = preview ? '已显示快速预览' : '已切换到「${it.name}」';
+        });
+      }
+      await _refresh(silent: true);
     } catch (e) {
-      if (mounted) setState(() => _statusMsg = '切图失败：$e');
+      if (mounted) {
+        setState(() {
+          _statusOk = false;
+          _statusMsg = '切换未成功，请重试';
+        });
+      }
     } finally {
       if (mounted) setState(() => _loading = false);
     }
   }
 
   Future<void> _delete(AlbumItem it) async {
-    setState(() => _loading = true);
+    setState(() {
+      _loading = true;
+      _batchProgress = null;
+    });
     try {
       if (_useBleAlbum) {
         await widget.ble.albumDeleteBle(it.id);
       } else {
         await _api.delete(it.id);
       }
-      await _refresh();
+      await _refresh(silent: true);
     } catch (e) {
-      if (mounted) setState(() => _statusMsg = '删除失败：$e');
+      if (mounted) {
+        setState(() {
+          _statusOk = false;
+          _statusMsg = '删除未成功，请重试';
+        });
+      }
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -1257,16 +1338,16 @@ class _AlbumTabState extends State<AlbumTab> {
     final snap = _snap;
     return Scaffold(
       appBar: AppBar(
-        title: const Text('设备相册', style: TextStyle(fontWeight: FontWeight.w600)),
+        title: const Text('相框相册', style: TextStyle(fontWeight: FontWeight.w600)),
         actions: [
           IconButton(
             icon: const Icon(Icons.refresh),
-            onPressed: _loading ? null : _refresh,
+            onPressed: _loading ? null : () => _refresh(),
           ),
           FilledButton.icon(
             onPressed: _loading ? null : _batchAddPhotos,
             icon: const Icon(Icons.add_photo_alternate_outlined, size: 18),
-            label: const Text('批量存入'),
+            label: const Text('批量导入'),
           ),
           const SizedBox(width: 12),
         ],
@@ -1285,23 +1366,27 @@ class _AlbumTabState extends State<AlbumTab> {
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
                         Text(
-                          '${snap.storage == 'sd' ? 'SD 卡' : '机身存储'} · 已存 ${snap.items.length}/${snap.maxSlots} 张',
+                          '最近缓存 ${snap.items.length} / ${snap.maxSlots} 张',
                           style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
                         ),
                         Text(
-                          '${AlbumSnapshot.formatKb(snap.usedKb)} / ${AlbumSnapshot.formatKb(snap.totalKb)}',
+                          '${snap.storage == 'sd' ? 'SD 卡' : '机身'} · ${AlbumSnapshot.formatKb(snap.totalKb)}',
                           style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
                         ),
                       ],
                     ),
                     const SizedBox(height: 8),
-                    LinearProgressIndicator(
-                      value: snap.totalKb > 0 ? (snap.usedKb / snap.totalKb).clamp(0.0, 1.0) : 0,
+                    ClipRRect(
                       borderRadius: BorderRadius.circular(4),
+                      child: LinearProgressIndicator(
+                        value: snap.maxSlots > 0
+                            ? (snap.items.length / snap.maxSlots).clamp(0.0, 1.0)
+                            : 0,
+                      ),
                     ),
                     const SizedBox(height: 8),
                     Text(
-                      '短按机身 BOOT 键可 1.5s 黑白预览切图，停手 3 秒自动全彩刷新',
+                      '每次发送照片自动缓存，超出 ${snap.maxSlots} 张自动替换最早的照片；短按机身按键可随时翻看',
                       style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
                     ),
                   ],
@@ -1310,17 +1395,72 @@ class _AlbumTabState extends State<AlbumTab> {
             ),
           if (_statusMsg != null) ...[
             const SizedBox(height: 10),
-            if (_loading) const LinearProgressIndicator(),
-            if (_loading) const SizedBox(height: 6),
-            Text(_statusMsg!,
-                textAlign: TextAlign.center,
-                style: TextStyle(color: cs.primary, fontSize: 13)),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              decoration: BoxDecoration(
+                color: _statusOk
+                    ? Colors.green.withValues(alpha: 0.14)
+                    : cs.primaryContainer.withValues(alpha: 0.45),
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Column(
+                children: [
+                  if (_loading) ...[
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(4),
+                      child: LinearProgressIndicator(value: _batchProgress, minHeight: 6),
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      if (_statusOk && !_loading) ...[
+                        const Icon(Icons.check_circle_rounded, color: Colors.green, size: 18),
+                        const SizedBox(width: 6),
+                      ],
+                      Flexible(
+                        child: Text(
+                          _statusMsg!,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            color: _statusOk ? Colors.green : cs.onSurface,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
           ],
           const SizedBox(height: 12),
+          if (snap == null && !_loading)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 48),
+              child: Center(
+                child: Column(
+                  children: [
+                    Text(
+                      widget.ble.isConnected ? '正在同步相框相册…' : '连接相框后即可查看最近缓存的照片',
+                      style: TextStyle(color: cs.onSurfaceVariant),
+                    ),
+                    const SizedBox(height: 12),
+                    if (widget.ble.isConnected)
+                      FilledButton.tonal(
+                        onPressed: () => _refresh(),
+                        child: const Text('刷新相册'),
+                      ),
+                  ],
+                ),
+              ),
+            ),
           if (snap != null && snap.items.isEmpty)
             const Padding(
               padding: EdgeInsets.symmetric(vertical: 48),
-              child: Center(child: Text('设备相册为空，点右上角「批量存入」添加照片')),
+              child: Center(child: Text('暂无缓存照片，去「传图」发送或点右上角「批量导入」')),
             ),
           if (snap != null)
             for (final it in snap.items)
