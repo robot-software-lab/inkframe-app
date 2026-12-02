@@ -185,9 +185,34 @@ class _PhotoTransferTabState extends State<PhotoTransferTab> {
       return;
     }
 
-    // Saving to device SD album: wake device SoftAP (InkFrame-E6 @ 192.168.4.1) via BLE,
-    // attempt native OS hotspot confirmation popup (Android WifiNetworkSpecifier / iOS NEHotspotConfiguration),
-    // auto-fallback to guided settings card if unsigned/free Apple ID, then turn OFF device Wi-Fi immediately.
+    // Saving to device SD album:
+    // On fw-v0.10.7+ (bleAlbum == true), save 100% over Bluetooth (zero Wi-Fi switching!), then display.
+    if (ble.isConnected && ble.status?.bleAlbum == true) {
+      setState(() {
+        _wifiSending = true;
+        _statusMsg = '正在通过蓝牙存入设备 SD 卡相册...';
+      });
+      try {
+        final newId = await ble.albumSaveBle(
+          name: _photoName,
+          passes: r.passes,
+          speed: 1,
+          onProgress: (m) {
+            if (mounted) setState(() => _statusMsg = m);
+          },
+        );
+        if (mounted) setState(() => _statusMsg = '已存入 SD 卡相册，正在刷新上屏...');
+        await ble.albumShowBle(newId, preview: false);
+        if (mounted) setState(() => _statusMsg = '已存入设备相册并完成刷新');
+      } catch (e) {
+        if (mounted) setState(() => _statusMsg = '蓝牙存入相册失败：$e');
+      } finally {
+        if (mounted) setState(() => _wifiSending = false);
+      }
+      return;
+    }
+
+    // Legacy firmware (< fw-v0.10.7) fallback: wake device SoftAP via BLE.
     final http = InkFrameAlbumHttp('192.168.4.1');
     if (!await http.isReachable()) {
       if (!ble.isConnected) {
@@ -1055,9 +1080,14 @@ class _AlbumTabState extends State<AlbumTab> {
     return true;
   }
 
+  bool get _useBleAlbum => widget.ble.isConnected && widget.ble.status?.bleAlbum == true;
+
   @override
   void initState() {
     super.initState();
+    if (_useBleAlbum) {
+      Future<void>.microtask(_refresh);
+    }
   }
 
   @override
@@ -1067,6 +1097,21 @@ class _AlbumTabState extends State<AlbumTab> {
   }
 
   Future<void> _refresh() async {
+    if (_useBleAlbum) {
+      setState(() {
+        _loading = true;
+        _statusMsg = null;
+      });
+      try {
+        final snap = await widget.ble.albumListBle();
+        if (mounted) setState(() => _snap = snap);
+      } catch (e) {
+        if (mounted) setState(() => _statusMsg = '蓝牙读取相册失败：$e');
+      } finally {
+        if (mounted) setState(() => _loading = false);
+      }
+      return;
+    }
     if (!await _ensureApReady('读取设备相册需要临时连接设备热点 Wi-Fi')) return;
     setState(() {
       _loading = true;
@@ -1086,6 +1131,47 @@ class _AlbumTabState extends State<AlbumTab> {
     final picker = ImagePicker();
     final picked = await picker.pickMultiImage();
     if (picked.isEmpty) return;
+
+    if (_useBleAlbum) {
+      setState(() {
+        _loading = true;
+        _statusMsg = '已选 ${picked.length} 张照片，正在通过蓝牙批量存入 SD 卡（全程无需连 Wi-Fi）...';
+      });
+      try {
+        for (var idx = 0; idx < picked.length; idx++) {
+          final x = picked[idx];
+          if (mounted) {
+            setState(() => _statusMsg = '正在处理第 ${idx + 1}/${picked.length} 张...');
+          }
+          final bytes = await x.readAsBytes();
+          final res = await InkFramePipeline.renderAsync(
+            bytes,
+            const InkFrameRenderOptions(colorMode: InkFrameColorMode.lut30),
+          );
+          await widget.ble.albumSaveBle(
+            name: x.name.split('.').first,
+            passes: res.passes,
+            speed: 1,
+            onProgress: (m) {
+              if (mounted) setState(() => _statusMsg = '[${idx + 1}/${picked.length}] $m');
+            },
+          );
+        }
+        final snap = await widget.ble.albumListBle();
+        if (mounted) {
+          setState(() {
+            _snap = snap;
+            _statusMsg = '全部 ${picked.length} 张已通过蓝牙存入 SD 卡！短按机身 BOOT 键即可切图';
+          });
+        }
+      } catch (e) {
+        if (mounted) setState(() => _statusMsg = '蓝牙批量存入中断：$e');
+      } finally {
+        if (mounted) setState(() => _loading = false);
+      }
+      return;
+    }
+
     if (!await _ensureApReady('批量存入 ${picked.length} 张照片，自动使用高速 Wi-Fi 传输')) return;
 
     setState(() {
@@ -1136,7 +1222,11 @@ class _AlbumTabState extends State<AlbumTab> {
       _statusMsg = preview ? '正在 1.5s 黑白预览「${it.name}」...' : '正在全彩刷新「${it.name}」...';
     });
     try {
-      await _api.show(it.id, preview: preview);
+      if (_useBleAlbum) {
+        await widget.ble.albumShowBle(it.id, preview: preview);
+      } else {
+        await _api.show(it.id, preview: preview);
+      }
       await _refresh();
     } catch (e) {
       if (mounted) setState(() => _statusMsg = '切图失败：$e');
@@ -1148,7 +1238,11 @@ class _AlbumTabState extends State<AlbumTab> {
   Future<void> _delete(AlbumItem it) async {
     setState(() => _loading = true);
     try {
-      await _api.delete(it.id);
+      if (_useBleAlbum) {
+        await widget.ble.albumDeleteBle(it.id);
+      } else {
+        await _api.delete(it.id);
+      }
       await _refresh();
     } catch (e) {
       if (mounted) setState(() => _statusMsg = '删除失败：$e');

@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'inkframe_album_http.dart';
 import 'inkframe_core_ffi.dart';
 import 'inkframe_pipeline.dart';
 import 'release_service.dart';
@@ -25,6 +26,7 @@ class InkFrameStatus {
     required this.fastMono,
     required this.authV,
     required this.encOta,
+    required this.bleAlbum,
     required this.w,
     required this.h,
     required this.frame,
@@ -56,6 +58,7 @@ class InkFrameStatus {
         fastMono: j['fm'] == true,
         authV: (j['auth_v'] as num?)?.toInt() ?? 0,
         encOta: j['enc_ota'] == true,
+        bleAlbum: j['ble_album'] == true,
         w: (j['w'] as num?)?.toInt() ?? 480,
         h: (j['h'] as num?)?.toInt() ?? 720,
         frame: (j['frame'] as num?)?.toInt() ?? 172800,
@@ -77,7 +80,7 @@ class InkFrameStatus {
   final String fw, ver, slot, chg, rtc, wifi, ip, ssid;
   final int otaMax, authV, w, h, frame, rot, mtu, soc, vbat;
   /// fmCapable: firmware has the fast B/W waveform; fastMono: glass currently holds a pure B/W image (safe to use it).
-  final bool ota, lut54, lut102, speed, fmCapable, fastMono, encOta, rle, busy, vbus, tf;
+  final bool ota, lut54, lut102, speed, fmCapable, fastMono, encOta, bleAlbum, rle, busy, vbus, tf;
 }
 
 enum BleConnPhase { idle, scanning, connecting, ready, disconnected }
@@ -843,6 +846,272 @@ class InkFrameBleClient extends ChangeNotifier {
         _log(transferDetail);
         notifyListeners();
       }
+    }
+  }
+
+  Future<void> _streamPassLocked({
+    required Uint8List frameBytes,
+    required int wirePass,
+    required int passIdx,
+    required int totalPasses,
+    required bool fastMono,
+    required int speed,
+    required bool albumOnly,
+    required bool supportsAuth,
+    void Function(String detail, double progress)? onUpdate,
+  }) async {
+    final passTag = totalPasses > 1 ? '[Pass ${passIdx + 1}/$totalPasses] ' : '';
+    _evtQueue.clear();
+    _ackedBytes = 0;
+    uploadProgress = 0.0;
+    speedKBps = 0.0;
+    transferPhase = BleTransferPhase.requestingReady;
+    transferDetail = '${passTag}等待设备就绪…';
+    notifyListeners();
+
+    final fnv = InkFramePipeline.fnv1aHex(frameBytes);
+    Uint8List wireBytes = frameBytes;
+    final beginCmd = <String, dynamic>{
+      'cmd': 'begin',
+      'pass': wirePass,
+      'bytes': frameBytes.length,
+      'fnv': fnv,
+      if (albumOnly) 'album_only': true,
+    };
+    if (!albumOnly && !fastMono && passIdx == 0 && status?.speed == true) {
+      beginCmd['speed'] = speed.clamp(0, 2);
+    }
+    if (status?.rle == true) {
+      final comp = InkFramePipeline.rleEncode(frameBytes);
+      if (comp.length < frameBytes.length - 2048) {
+        wireBytes = comp;
+        beginCmd['enc'] = 'rle';
+        beginCmd['cbytes'] = comp.length;
+      }
+    }
+    if (!fastMono &&
+        passIdx >= 1 &&
+        supportsAuth &&
+        hardwareVerified &&
+        _authNonce != null &&
+        _authMacAscii != null) {
+      wireBytes = InkFrameCoreFfi.cryptBlePass(
+        nonce: _authNonce!,
+        macAscii: _authMacAscii!,
+        passIdx: wirePass,
+        payload: wireBytes,
+      );
+      beginCmd['enc_s'] = true;
+    }
+
+    await sendCtrl(beginCmd);
+    final ready = await _waitEvent(const Duration(seconds: 10));
+    if (ready['evt'] != 'ready') {
+      throw StateError('${passTag}设备拒绝接收：$ready');
+    }
+
+    final devChunk = (ready['chunk'] as num?)?.toInt() ?? 240;
+    final windowLimit = (ready['window'] as num?)?.toInt() ?? 10240;
+    final localMtu = (_device?.mtuNow ?? 512) - 3;
+    final maxChunk = Platform.isIOS
+        ? math.min(devChunk, 495)
+        : math.min(math.min(devChunk, localMtu), 495);
+    final chunkSize = math.max(20, maxChunk);
+
+    transferPhase = BleTransferPhase.uploading;
+    notifyListeners();
+
+    final sw = Stopwatch()..start();
+    int sent = 0;
+    int lastUiMs = 0;
+
+    while (sent < wireBytes.length) {
+      if (_abortRequested) return;
+      while (sent - _ackedBytes >= windowLimit) {
+        if (_abortRequested) return;
+        if (_evtQueue.isNotEmpty && _evtQueue.first['evt'] == 'err') {
+          throw StateError('${passTag}设备中止：${_evtQueue.removeAt(0)['msg']}');
+        }
+        await _waitAck(const Duration(seconds: 10));
+      }
+
+      final batch = <Future<void>>[];
+      while (sent < wireBytes.length &&
+          batch.length < 4 &&
+          (sent - _ackedBytes) + chunkSize <= windowLimit) {
+        final end = math.min(sent + chunkSize, wireBytes.length);
+        final slice = Uint8List.sublistView(wireBytes, sent, end);
+        batch.add(_dataChar!.write(slice, withoutResponse: true, allowLongWrite: false));
+        sent = end;
+      }
+      if (batch.isEmpty) {
+        final end = math.min(sent + chunkSize, wireBytes.length);
+        final slice = Uint8List.sublistView(wireBytes, sent, end);
+        batch.add(_dataChar!.write(slice, withoutResponse: true, allowLongWrite: false));
+        sent = end;
+      }
+      await Future.wait(batch);
+
+      final nowMs = sw.elapsedMilliseconds;
+      if (nowMs - lastUiMs >= 80 || sent == wireBytes.length) {
+        lastUiMs = nowMs;
+        final sec = math.max(0.05, nowMs / 1000.0);
+        uploadProgress = sent / wireBytes.length;
+        speedKBps = (sent / 1024.0) / sec;
+        final msg =
+            '${passTag}蓝牙写入 ${(sent / 1024.0).toStringAsFixed(0)}/${(wireBytes.length / 1024.0).toStringAsFixed(0)} KB (${speedKBps.toStringAsFixed(1)} KB/s)';
+        transferDetail = msg;
+        onUpdate?.call(msg, uploadProgress);
+        notifyListeners();
+      }
+    }
+
+    while (!_abortRequested) {
+      final evt = await _waitEvent(const Duration(seconds: 60));
+      final kind = evt['evt']?.toString();
+      if (kind == 'done') {
+        break;
+      } else if (kind == 'err') {
+        throw StateError(evt['msg']?.toString() ?? '传输错误');
+      }
+    }
+  }
+
+  /// Pure-BLE device SD/Flash album list (zero Wi-Fi required).
+  Future<AlbumSnapshot> albumListBle() async {
+    if (!isConnected || _ctrlChar == null) {
+      throw StateError('请先连接蓝牙设备');
+    }
+    _evtQueue.clear();
+    await sendCtrl({'cmd': 'album_list'});
+
+    String storage = 'flash';
+    int maxSlots = 16;
+    int activeId = 0;
+    int usedKb = 0;
+    int totalKb = 0;
+    final items = <AlbumItem>[];
+
+    while (true) {
+      final evt = await _waitEvent(const Duration(seconds: 10));
+      final kind = evt['evt']?.toString();
+      if (kind == 'album_meta') {
+        storage = (evt['storage'] as String?) ?? 'flash';
+        maxSlots = (evt['max_slots'] as num?)?.toInt() ?? 16;
+        activeId = (evt['active_id'] as num?)?.toInt() ?? 0;
+        usedKb = (evt['used_kb'] as num?)?.toInt() ?? 0;
+        totalKb = (evt['total_kb'] as num?)?.toInt() ?? 0;
+      } else if (kind == 'album_items') {
+        final raw = (evt['items'] as List<dynamic>? ?? const []);
+        for (final e in raw) {
+          items.add(AlbumItem.fromJson(e as Map<String, dynamic>));
+        }
+      } else if (kind == 'album_done') {
+        break;
+      } else if (kind == 'err') {
+        throw StateError(evt['msg']?.toString() ?? '读取相册失败');
+      }
+    }
+    return AlbumSnapshot(
+      activeId: activeId,
+      usedKb: usedKb,
+      totalKb: totalKb,
+      storage: storage,
+      maxSlots: maxSlots,
+      items: items,
+    );
+  }
+
+  /// Pure-BLE save a rendered photo directly into SD/Flash album without screen flashing.
+  Future<int> albumSaveBle({
+    required String name,
+    required List<Uint8List> passes,
+    int speed = 1,
+    void Function(String status)? onProgress,
+  }) async {
+    if (!isConnected || _ctrlChar == null || _dataChar == null) {
+      throw StateError('请先连接蓝牙设备');
+    }
+    final bool supportsAuth = (status?.authV ?? 0) >= 1;
+    if (passes.length > 1 && supportsAuth && !hardwareVerified) {
+      final ok = await _performHardwareAuth();
+      if (!ok) throw StateError('设备硬件鉴权未通过');
+    }
+
+    final safeName = name.replaceAll(RegExp(r'[^a-zA-Z0-9_\-\u4e00-\u9fa5]'), '_');
+    final finalName = safeName.isEmpty
+        ? 'Photo'
+        : safeName.substring(0, safeName.length.clamp(0, 24));
+
+    _abortRequested = false;
+    _evtQueue.clear();
+    onProgress?.call('正在通过蓝牙创建相册条目...');
+    await sendCtrl({
+      'cmd': 'album_save_begin',
+      'name': finalName,
+      'passes': passes.length,
+      'speed': speed,
+    });
+    final beg = await _waitEvent(const Duration(seconds: 10));
+    if (beg['evt'] != 'album_ok') {
+      throw StateError(beg['msg']?.toString() ?? '相册空间不足或固件版本过旧');
+    }
+    final newId = (beg['id'] as num?)?.toInt() ?? 0;
+
+    try {
+      for (int i = 0; i < passes.length; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+        final wirePass = (passes.length == 2 && i == 1) ? 5 : i;
+        await _streamPassLocked(
+          frameBytes: passes[i],
+          wirePass: wirePass,
+          passIdx: i,
+          totalPasses: passes.length,
+          fastMono: false,
+          speed: speed,
+          albumOnly: true,
+          supportsAuth: supportsAuth,
+          onUpdate: (msg, _) => onProgress?.call(msg),
+        );
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      _evtQueue.clear();
+      await sendCtrl({'cmd': 'album_save_commit'});
+      final fin = await _waitEvent(const Duration(seconds: 10));
+      if (fin['evt'] != 'album_ok') {
+        throw StateError(fin['msg']?.toString() ?? '相册提交失败');
+      }
+      transferPhase = BleTransferPhase.done;
+      transferDetail = '已通过蓝牙存入设备相册';
+      notifyListeners();
+      return newId;
+    } catch (e) {
+      transferPhase = BleTransferPhase.failed;
+      transferDetail = '蓝牙存入失败：$e';
+      notifyListeners();
+      rethrow;
+    }
+  }
+
+  /// Pure-BLE display a stored album photo on the E-Ink screen.
+  Future<void> albumShowBle(int id, {bool preview = false}) async {
+    if (!isConnected || _ctrlChar == null) throw StateError('请先连接蓝牙设备');
+    _evtQueue.clear();
+    await sendCtrl({'cmd': 'album_show', 'id': id, 'preview': preview});
+    final evt = await _waitEvent(const Duration(seconds: 60));
+    if (evt['evt'] != 'album_ok') {
+      throw StateError(evt['msg']?.toString() ?? '切图失败');
+    }
+  }
+
+  /// Pure-BLE delete a stored album photo.
+  Future<void> albumDeleteBle(int id) async {
+    if (!isConnected || _ctrlChar == null) throw StateError('请先连接蓝牙设备');
+    _evtQueue.clear();
+    await sendCtrl({'cmd': 'album_delete', 'id': id});
+    final evt = await _waitEvent(const Duration(seconds: 10));
+    if (evt['evt'] != 'album_ok') {
+      throw StateError(evt['msg']?.toString() ?? '删除失败');
     }
   }
 
