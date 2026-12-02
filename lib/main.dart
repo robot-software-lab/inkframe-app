@@ -171,8 +171,12 @@ class _PhotoTransferTabState extends State<PhotoTransferTab> {
     final r = _rendered;
     if (r == null) return;
     final ble = widget.ble;
+    if (!ble.isBound) {
+      await showBindDeviceSheet(context, ble);
+      return;
+    }
     if (!ble.isConnected) {
-      setState(() => _localError = '请先点击右上角连接相框');
+      setState(() => _localError = '相框未连接，请先点击右上角连接相框');
       return;
     }
     setState(() => _localError = null);
@@ -193,19 +197,25 @@ class _PhotoTransferTabState extends State<PhotoTransferTab> {
             padding: const EdgeInsets.only(right: 12),
             child: ActionChip(
               avatar: Icon(
-                Icons.circle,
-                size: 10,
-                color: ble.isConnected ? Colors.greenAccent : cs.outline,
+                ble.isBound ? Icons.circle : Icons.add_link,
+                size: ble.isBound ? 10 : 16,
+                color: ble.isConnected
+                    ? Colors.greenAccent
+                    : (ble.isBound ? cs.outline : cs.primary),
               ),
               label: Text(
                 ble.isConnected
                     ? '${ble.deviceName} · ${ble.status?.soc ?? 0}%'
-                    : (ble.connPhase == BleConnPhase.scanning ? '搜索中...' : '连接设备'),
+                    : (!ble.isBound
+                        ? '绑定相框'
+                        : (ble.isConnecting ? '连接中…' : '重连相框')),
                 style: const TextStyle(fontSize: 12),
               ),
-              onPressed: ble.isConnected
-                  ? () => ble.disconnect()
-                  : () => ble.scanAndConnect(),
+              onPressed: !ble.isBound
+                  ? () => showBindDeviceSheet(context, ble)
+                  : (ble.isConnected
+                      ? () => ble.disconnect()
+                      : () => ble.scanAndConnect()),
             ),
           ),
         ],
@@ -527,11 +537,21 @@ class _DeviceControlTabState extends State<DeviceControlTab> {
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
         children: [
-          _sectionTitle('蓝牙连接'),
+          _sectionTitle('相框绑定与连接'),
           Card(
             elevation: 0,
             child: Column(
               children: [
+                ListTile(
+                  title: const Text('已绑定相框'),
+                  trailing: Text(
+                    ble.isBound ? (ble.boundName ?? 'InkFrame') : '未绑定',
+                    style: TextStyle(
+                      fontWeight: FontWeight.w600,
+                      color: ble.isBound ? Theme.of(context).colorScheme.primary : null,
+                    ),
+                  ),
+                ),
                 ListTile(
                   title: const Text('当前状态'),
                   trailing: Text(ble.connDetail),
@@ -542,8 +562,8 @@ class _DeviceControlTabState extends State<DeviceControlTab> {
                     trailing: Text('${ble.rssi} dBm'),
                   ),
                 SwitchListTile(
-                  title: const Text('打开 App 时自动连接蓝牙'),
-                  subtitle: const Text('默认开启，启动后自动搜索并连接 InkFrame-E6'),
+                  title: const Text('打开 App 时自动连接'),
+                  subtitle: const Text('仅自动连接已绑定的相框，未绑定时不主动连接'),
                   value: ble.autoConnect,
                   onChanged: ble.setAutoConnect,
                 ),
@@ -551,17 +571,55 @@ class _DeviceControlTabState extends State<DeviceControlTab> {
                   padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
                   child: Row(
                     children: [
-                      Expanded(
-                        child: ble.isConnected
-                            ? OutlinedButton(
-                                onPressed: ble.disconnect,
-                                child: const Text('断开连接'),
-                              )
-                            : FilledButton(
-                                onPressed: ble.isConnecting ? null : ble.scanAndConnect,
-                                child: Text(ble.isConnecting ? ble.connDetail : '扫描并连接 InkFrame-E6'),
+                      if (!ble.isBound)
+                        Expanded(
+                          child: FilledButton.icon(
+                            onPressed: () => showBindDeviceSheet(context, ble),
+                            icon: const Icon(Icons.add_link, size: 18),
+                            label: const Text('搜索并绑定附近相框'),
+                          ),
+                        )
+                      else ...[
+                        Expanded(
+                          child: ble.isConnected
+                              ? OutlinedButton(
+                                  onPressed: ble.disconnect,
+                                  child: const Text('断开连接'),
+                                )
+                              : FilledButton(
+                                  onPressed: ble.isConnecting ? null : ble.scanAndConnect,
+                                  child: Text(ble.isConnecting ? '连接中…' : '连接相框'),
+                                ),
+                        ),
+                        const SizedBox(width: 10),
+                        OutlinedButton(
+                          onPressed: () async {
+                            final ok = await showDialog<bool>(
+                              context: context,
+                              builder: (ctx) => AlertDialog(
+                                title: const Text('解除绑定'),
+                                content: Text('确定要解除与「${ble.boundName ?? "InkFrame"}」的绑定吗？解除后下次需要按相框按键重新确认绑定。'),
+                                actions: [
+                                  TextButton(
+                                    onPressed: () => Navigator.pop(ctx, false),
+                                    child: const Text('取消'),
+                                  ),
+                                  FilledButton(
+                                    onPressed: () => Navigator.pop(ctx, true),
+                                    child: const Text('解除绑定'),
+                                  ),
+                                ],
                               ),
-                      ),
+                            );
+                            if (ok == true) {
+                              await ble.unbindDevice();
+                              _toast('已解除绑定');
+                            }
+                          },
+                          style: OutlinedButton.styleFrom(foregroundColor: Colors.red),
+                          child: const Text('解绑'),
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -1143,10 +1201,14 @@ class _AlbumTabState extends State<AlbumTab> {
   }
 
   Future<void> _batchAddPhotos() async {
+    if (!widget.ble.isBound) {
+      final ok = await showBindDeviceSheet(context, widget.ble);
+      if (ok != true || !mounted) return;
+    }
     if (!widget.ble.isConnected) {
       setState(() {
         _statusOk = false;
-        _statusMsg = '请先在「传图」页点击右上角连接相框';
+        _statusMsg = '相框未连接，请先在「传图」页点击右上角重连相框';
       });
       return;
     }
@@ -1629,6 +1691,273 @@ class _ApAutoConnectDialogState extends State<_ApAutoConnectDialog> {
           child: const Text('取消'),
         ),
       ],
+    );
+  }
+}
+
+/// Interactive consumer pairing sheet:
+/// 1) Scans nearby unconnected InkFrame devices (never auto-connects)
+/// 2) User picks a frame -> prompts "请在相框上按一下按键确认绑定" with 30s countdown
+/// 3) Persists binding on physical button confirmation so future launches auto-connect directly
+Future<bool?> showBindDeviceSheet(BuildContext context, InkFrameBleClient ble) {
+  return showModalBottomSheet<bool>(
+    context: context,
+    isScrollControlled: true,
+    isDismissible: false,
+    enableDrag: false,
+    showDragHandle: true,
+    builder: (ctx) => _BindDeviceSheet(ble: ble),
+  );
+}
+
+class _BindDeviceSheet extends StatefulWidget {
+  const _BindDeviceSheet({required this.ble});
+  final InkFrameBleClient ble;
+
+  @override
+  State<_BindDeviceSheet> createState() => _BindDeviceSheetState();
+}
+
+enum _BindStep { scanning, connecting, waitButton, success }
+
+class _BindDeviceSheetState extends State<_BindDeviceSheet> {
+  _BindStep _step = _BindStep.scanning;
+  List<NearbyFrame> _devices = const [];
+  String? _selectedName;
+  String? _errorMsg;
+  int _countdown = 30;
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _startScan();
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    widget.ble.stopDiscoverNearby();
+    super.dispose();
+  }
+
+  Future<void> _startScan() async {
+    setState(() {
+      _step = _BindStep.scanning;
+      _devices = const [];
+      _errorMsg = null;
+    });
+    await widget.ble.startDiscoverNearby((list) {
+      if (mounted && _step == _BindStep.scanning) {
+        setState(() => _devices = list);
+      }
+    });
+  }
+
+  Future<void> _selectAndBind(NearbyFrame target) async {
+    setState(() {
+      _step = _BindStep.connecting;
+      _selectedName = target.name;
+      _errorMsg = null;
+    });
+
+    final ok = await widget.ble.bindNearbyDevice(
+      target,
+      onWaitButton: (timeoutSec) {
+        if (!mounted) return;
+        _timer?.cancel();
+        setState(() {
+          _step = _BindStep.waitButton;
+          _countdown = timeoutSec;
+        });
+        _timer = Timer.periodic(const Duration(seconds: 1), (t) {
+          if (!mounted) {
+            t.cancel();
+            return;
+          }
+          if (_countdown > 1) {
+            setState(() => _countdown--);
+          } else {
+            t.cancel();
+          }
+        });
+      },
+      onError: (msg) {
+        if (!mounted) return;
+        _timer?.cancel();
+        setState(() {
+          _step = _BindStep.scanning;
+          _errorMsg = msg;
+        });
+        _startScan();
+      },
+    );
+
+    if (ok && mounted) {
+      _timer?.cancel();
+      setState(() => _step = _BindStep.success);
+      await Future<void>.delayed(const Duration(milliseconds: 1100));
+      if (mounted) Navigator.pop(context, true);
+    }
+  }
+
+  Future<void> _cancel() async {
+    _timer?.cancel();
+    if (_step == _BindStep.waitButton || _step == _BindStep.connecting) {
+      await widget.ble.cancelPendingBind();
+    } else {
+      await widget.ble.stopDiscoverNearby();
+    }
+    if (mounted) Navigator.pop(context, false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  switch (_step) {
+                    _BindStep.scanning => '发现附近的相框',
+                    _BindStep.connecting => '正在连接相框…',
+                    _BindStep.waitButton => '请在相框上确认绑定',
+                    _BindStep.success => '绑定成功',
+                  },
+                  style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+                ),
+                if (_step != _BindStep.success)
+                  TextButton(onPressed: _cancel, child: const Text('取消')),
+              ],
+            ),
+            const SizedBox(height: 8),
+            if (_errorMsg != null) ...[
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: cs.errorContainer.withValues(alpha: 0.5),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(_errorMsg!, style: TextStyle(color: cs.error, fontSize: 13)),
+              ),
+              const SizedBox(height: 10),
+            ],
+            if (_step == _BindStep.scanning) ...[
+              Text(
+                '正在搜索附近未连接的 InkFrame 相框，点击下方设备开始绑定：',
+                style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant),
+              ),
+              const SizedBox(height: 12),
+              if (_devices.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 28),
+                  child: Column(
+                    children: [
+                      const CircularProgressIndicator(strokeWidth: 2.5),
+                      const SizedBox(height: 14),
+                      Text('正在搜索附近的相框…', style: TextStyle(color: cs.onSurfaceVariant)),
+                    ],
+                  ),
+                )
+              else
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 260),
+                  child: ListView.separated(
+                    shrinkWrap: true,
+                    itemCount: _devices.length,
+                    separatorBuilder: (_, __) => const SizedBox(height: 8),
+                    itemBuilder: (_, i) {
+                      final d = _devices[i];
+                      return Card(
+                        margin: EdgeInsets.zero,
+                        child: ListTile(
+                          leading: Icon(Icons.photo_size_select_actual_outlined, color: cs.primary),
+                          title: Text(d.name, style: const TextStyle(fontWeight: FontWeight.w600)),
+                          subtitle: Text('信号 ${d.rssi} dBm'),
+                          trailing: FilledButton.tonal(
+                            onPressed: () => _selectAndBind(d),
+                            child: const Text('绑定'),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              const SizedBox(height: 12),
+              OutlinedButton.icon(
+                onPressed: _startScan,
+                icon: const Icon(Icons.refresh, size: 18),
+                label: const Text('重新搜索'),
+              ),
+            ] else if (_step == _BindStep.connecting) ...[
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 32),
+                child: Column(
+                  children: [
+                    const CircularProgressIndicator(),
+                    const SizedBox(height: 16),
+                    Text('正在连接 ${_selectedName ?? "相框"}…'),
+                  ],
+                ),
+              ),
+            ] else if (_step == _BindStep.waitButton) ...[
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 20),
+                child: Column(
+                  children: [
+                    Container(
+                      width: 76,
+                      height: 76,
+                      decoration: BoxDecoration(
+                        color: cs.primaryContainer,
+                        shape: BoxShape.circle,
+                      ),
+                      child: Icon(Icons.touch_app_rounded, size: 40, color: cs.primary),
+                    ),
+                    const SizedBox(height: 16),
+                    const Text(
+                      '请短按一下相框上的任意按键',
+                      style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      '确认绑定「${_selectedName ?? "InkFrame"}」后，以后打开 App 将自动直连（剩余 ${_countdown}s）',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant),
+                    ),
+                  ],
+                ),
+              ),
+            ] else ...[
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 28),
+                child: Column(
+                  children: [
+                    const Icon(Icons.check_circle_rounded, color: Colors.green, size: 56),
+                    const SizedBox(height: 12),
+                    Text(
+                      '已绑定 ${_selectedName ?? "InkFrame"}',
+                      style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      '以后打开 App 会自动连接，无需再次按键确认',
+                      style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
     );
   }
 }

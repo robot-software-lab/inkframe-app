@@ -27,6 +27,10 @@ class InkFrameStatus {
     required this.authV,
     required this.encOta,
     required this.bleAlbum,
+    required this.bindV,
+    required this.bound,
+    required this.connBound,
+    required this.mac,
     required this.w,
     required this.h,
     required this.frame,
@@ -59,6 +63,10 @@ class InkFrameStatus {
         authV: (j['auth_v'] as num?)?.toInt() ?? 0,
         encOta: j['enc_ota'] == true,
         bleAlbum: j['ble_album'] == true,
+        bindV: (j['bind_v'] as num?)?.toInt() ?? 0,
+        bound: j['bound'] == true,
+        connBound: j['conn_bound'] == true,
+        mac: (j['mac'] ?? '').toString(),
         w: (j['w'] as num?)?.toInt() ?? 480,
         h: (j['h'] as num?)?.toInt() ?? 720,
         frame: (j['frame'] as num?)?.toInt() ?? 172800,
@@ -77,10 +85,22 @@ class InkFrameStatus {
         ssid: (j['ssid'] ?? '').toString(),
       );
 
-  final String fw, ver, slot, chg, rtc, wifi, ip, ssid;
-  final int otaMax, authV, w, h, frame, rot, mtu, soc, vbat;
+  final String fw, ver, slot, chg, rtc, wifi, ip, ssid, mac;
+  final int otaMax, authV, bindV, w, h, frame, rot, mtu, soc, vbat;
   /// fmCapable: firmware has the fast B/W waveform; fastMono: glass currently holds a pure B/W image (safe to use it).
-  final bool ota, lut54, lut102, speed, fmCapable, fastMono, encOta, bleAlbum, rle, busy, vbus, tf;
+  final bool ota, lut54, lut102, speed, fmCapable, fastMono, encOta, bleAlbum, bound, connBound, rle, busy, vbus, tf;
+}
+
+class NearbyFrame {
+  const NearbyFrame({
+    required this.device,
+    required this.name,
+    required this.rssi,
+  });
+
+  final BluetoothDevice device;
+  final String name;
+  final int rssi;
 }
 
 enum BleConnPhase { idle, scanning, connecting, ready, disconnected }
@@ -94,9 +114,13 @@ class InkFrameBleClient extends ChangeNotifier {
   static final Guid infoUuid = Guid('4855454c-0004-4c45-4146-4f535054454b');
 
   static const String _prefAutoConnect = 'inkframe_auto_connect_ble';
+  static const String _prefBoundId = 'inkframe_bound_remote_id';
+  static const String _prefBoundMac = 'inkframe_bound_mac';
+  static const String _prefBoundName = 'inkframe_bound_name';
+  static const String _prefBoundToken = 'inkframe_bound_token';
 
   BleConnPhase connPhase = BleConnPhase.idle;
-  String connDetail = '未连接';
+  String connDetail = '未绑定相框';
   BleTransferPhase transferPhase = BleTransferPhase.idle;
   String transferDetail = '';
   double uploadProgress = 0.0;
@@ -104,8 +128,18 @@ class InkFrameBleClient extends ChangeNotifier {
   bool autoConnect = true;
   bool _initialized = false;
 
+  String? boundRemoteId;
+  String? boundMac;
+  String? boundName;
+  String? boundToken;
+  bool get isBound =>
+      boundToken != null &&
+      boundToken!.isNotEmpty &&
+      boundRemoteId != null &&
+      boundRemoteId!.isNotEmpty;
+
   InkFrameStatus? status;
-  String deviceName = 'InkFrame-E6';
+  String deviceName = 'InkFrame';
   int? rssi;
   final List<String> logs = [];
 
@@ -136,20 +170,74 @@ class InkFrameBleClient extends ChangeNotifier {
       transferPhase == BleTransferPhase.uploading ||
       transferPhase == BleTransferPhase.refreshing;
 
-  /// Loads persisted settings and auto-connects on app launch when enabled (default: true).
+  /// Loads persisted binding & settings. Auto-connects ONLY if already bound to a frame!
   Future<void> init() async {
     if (_initialized) return;
     _initialized = true;
     try {
       final prefs = await SharedPreferences.getInstance();
       autoConnect = prefs.getBool(_prefAutoConnect) ?? true;
+      boundRemoteId = prefs.getString(_prefBoundId);
+      boundMac = prefs.getString(_prefBoundMac);
+      boundName = prefs.getString(_prefBoundName);
+      boundToken = prefs.getString(_prefBoundToken);
+      if (boundName != null && boundName!.isNotEmpty) {
+        deviceName = boundName!;
+      }
+      connDetail = isBound ? '准备连接 $deviceName…' : '未绑定相框';
     } catch (_) {
       autoConnect = true;
     }
     notifyListeners();
-    if (autoConnect) {
+    if (isBound && autoConnect) {
       unawaited(scanAndConnect(silentIfUnavailable: true));
     }
+  }
+
+  Future<void> _saveBinding({
+    required String remoteId,
+    required String mac,
+    required String name,
+    required String token,
+  }) async {
+    boundRemoteId = remoteId;
+    boundMac = mac;
+    boundName = name;
+    boundToken = token;
+    deviceName = name;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_prefBoundId, remoteId);
+      await prefs.setString(_prefBoundMac, mac);
+      await prefs.setString(_prefBoundName, name);
+      await prefs.setString(_prefBoundToken, token);
+    } catch (_) {}
+    notifyListeners();
+  }
+
+  Future<void> _clearLocalBinding() async {
+    boundRemoteId = null;
+    boundMac = null;
+    boundName = null;
+    boundToken = null;
+    deviceName = 'InkFrame';
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_prefBoundId);
+      await prefs.remove(_prefBoundMac);
+      await prefs.remove(_prefBoundName);
+      await prefs.remove(_prefBoundToken);
+    } catch (_) {}
+    notifyListeners();
+  }
+
+  static String _randomHex(int bytes) {
+    final rng = math.Random.secure();
+    final sb = StringBuffer();
+    for (int i = 0; i < bytes; i++) {
+      sb.write(rng.nextInt(256).toRadixString(16).padLeft(2, '0'));
+    }
+    return sb.toString();
   }
 
   Future<void> setAutoConnect(bool enabled) async {
@@ -250,26 +338,39 @@ class InkFrameBleClient extends ChangeNotifier {
     }
   }
 
+  /// Reconnects ONLY to the already-bound frame. Never connects to unbound frames automatically.
   Future<void> scanAndConnect({bool silentIfUnavailable = false}) async {
+    if (!isBound) {
+      connPhase = BleConnPhase.idle;
+      connDetail = '请先绑定相框';
+      notifyListeners();
+      return;
+    }
     if (isConnected || isConnecting) return;
     if (!await _ensurePermissions()) return;
     if (!await _ensureAdapterOn(silent: silentIfUnavailable)) return;
 
     await _scanSub?.cancel();
     connPhase = BleConnPhase.scanning;
-    connDetail = '正在扫描 InkFrame-E6…';
+    connDetail = '正在寻找已绑定的 ${boundName ?? "InkFrame"}…';
     _log(connDetail);
     notifyListeners();
 
     try {
-      // Reuse already-connected iOS/Android system peripheral if present.
+      bool matchesBound(BluetoothDevice d, String advName) {
+        if (d.remoteId.str == boundRemoteId) return true;
+        final n = advName.isNotEmpty ? advName : d.platformName;
+        if (boundName != null && boundName!.isNotEmpty && n == boundName) return true;
+        return false;
+      }
+
+      // Reuse already-connected iOS/Android system peripheral ONLY if it is our bound device.
       try {
         final sysDevs = await FlutterBluePlus.systemDevices([serviceUuid]);
         for (final d in sysDevs) {
-          final n = d.platformName;
-          if (n.isEmpty || n.startsWith('InkFrame') || n.startsWith('HueLeaf')) {
-            deviceName = n.isNotEmpty ? n : 'InkFrame-E6';
-            await _connectDevice(d);
+          if (matchesBound(d, d.platformName)) {
+            deviceName = d.platformName.isNotEmpty ? d.platformName : (boundName ?? 'InkFrame');
+            await _connectDevice(d, verifyBinding: true);
             return;
           }
         }
@@ -282,11 +383,8 @@ class InkFrameBleClient extends ChangeNotifier {
           final advName = r.advertisementData.advName;
           final platName = r.device.platformName;
           final name = advName.isNotEmpty ? advName : platName;
-          final hasSvc = r.advertisementData.serviceUuids.contains(serviceUuid);
-          if (hasSvc ||
-              name.startsWith('InkFrame') ||
-              name.startsWith('HueLeaf')) {
-            deviceName = name.isNotEmpty ? name : 'InkFrame-E6';
+          if (matchesBound(r.device, name)) {
+            deviceName = name.isNotEmpty ? name : (boundName ?? 'InkFrame');
             rssi = r.rssi;
             if (!foundCompleter.isCompleted) {
               foundCompleter.complete(r.device);
@@ -308,24 +406,158 @@ class InkFrameBleClient extends ChangeNotifier {
 
       if (target == null) {
         connPhase = silentIfUnavailable ? BleConnPhase.idle : BleConnPhase.disconnected;
-        connDetail = silentIfUnavailable ? '未发现设备，点击手动连接' : '未发现附近设备，请确认已开机';
+        connDetail = silentIfUnavailable ? '未发现已绑定的相框' : '未找到已绑定的相框，请确认已开机';
         _log(connDetail);
         notifyListeners();
         return;
       }
 
-      // Let iOS CoreBluetooth finish stopping scan before opening GATT link.
       await Future.delayed(const Duration(milliseconds: 220));
-      await _connectDevice(target);
+      await _connectDevice(target, verifyBinding: true);
     } catch (e) {
       connPhase = BleConnPhase.disconnected;
-      connDetail = '扫描失败：$e';
+      connDetail = '连接失败：$e';
       _log(connDetail);
       notifyListeners();
     }
   }
 
-  Future<void> _connectDevice(BluetoothDevice device) async {
+  /// Scan for all currently advertising (unconnected) InkFrame devices without auto-connecting.
+  Future<void> startDiscoverNearby(void Function(List<NearbyFrame> devices) onUpdate) async {
+    if (!await _ensurePermissions()) return;
+    if (!await _ensureAdapterOn(silent: false)) return;
+    await _scanSub?.cancel();
+    final found = <String, NearbyFrame>{};
+
+    _scanSub = FlutterBluePlus.scanResults.listen((results) {
+      bool changed = false;
+      for (final r in results) {
+        final advName = r.advertisementData.advName;
+        final platName = r.device.platformName;
+        final name = advName.isNotEmpty ? advName : platName;
+        final hasSvc = r.advertisementData.serviceUuids.contains(serviceUuid);
+        if (hasSvc || name.startsWith('InkFrame') || name.startsWith('HueLeaf')) {
+          final id = r.device.remoteId.str;
+          found[id] = NearbyFrame(
+            device: r.device,
+            name: name.isNotEmpty ? name : 'InkFrame',
+            rssi: r.rssi,
+          );
+          changed = true;
+        }
+      }
+      if (changed) {
+        final list = found.values.toList()..sort((a, b) => b.rssi.compareTo(a.rssi));
+        onUpdate(list);
+      }
+    });
+
+    await FlutterBluePlus.startScan(
+      withServices: [serviceUuid],
+      timeout: const Duration(seconds: 15),
+    );
+  }
+
+  Future<void> stopDiscoverNearby() async {
+    await FlutterBluePlus.stopScan();
+    await _scanSub?.cancel();
+    _scanSub = null;
+  }
+
+  /// Interactive binding flow: connects to selected nearby frame, requests physical button confirmation,
+  /// saves owner binding locally on `bind_ok`, and unlocks the session immediately.
+  Future<bool> bindNearbyDevice(
+    NearbyFrame target, {
+    required void Function(int timeoutSec) onWaitButton,
+    required void Function(String message) onError,
+  }) async {
+    await stopDiscoverNearby();
+    if (isConnected) {
+      await disconnect();
+    }
+    deviceName = target.name;
+    rssi = target.rssi;
+
+    final connected = await _connectDevice(target.device, verifyBinding: false);
+    if (!connected) {
+      onError('未能连接到 ${target.name}，请重试');
+      return false;
+    }
+
+    final token = _randomHex(16);
+    try {
+      _evtQueue.clear();
+      await sendCtrl({'cmd': 'bind_req', 'token': token});
+      final waitEvt = await _waitForEvent({'bind_wait_btn'}, const Duration(seconds: 8));
+      if (waitEvt['evt'] != 'bind_wait_btn') {
+        throw StateError(waitEvt['msg']?.toString() ?? '设备不支持绑定');
+      }
+      final timeoutSec = (waitEvt['timeout'] as num?)?.toInt() ?? 30;
+      onWaitButton(timeoutSec);
+
+      final res = await _waitForEvent(
+        {'bind_ok', 'bind_timeout', 'bind_cancelled'},
+        Duration(seconds: timeoutSec + 5),
+      );
+      final kind = res['evt']?.toString() ?? '';
+      if (kind == 'bind_ok') {
+        final mac = (res['mac'] ?? status?.mac ?? '').toString();
+        final confirmedName = (res['name'] ?? target.name).toString();
+        await _saveBinding(
+          remoteId: target.device.remoteId.str,
+          mac: mac,
+          name: confirmedName.isNotEmpty ? confirmedName : target.name,
+          token: token,
+        );
+        connPhase = BleConnPhase.ready;
+        connDetail = '已连接';
+        await refreshStatus();
+        if ((status?.authV ?? 0) >= 1) {
+          await _performHardwareAuth();
+        }
+        notifyListeners();
+        return true;
+      } else if (kind == 'bind_timeout') {
+        onError('等待按键确认超时，请重试');
+      } else if (kind == 'bind_cancelled') {
+        onError('已取消绑定');
+      } else {
+        onError(res['msg']?.toString() ?? '绑定失败');
+      }
+    } catch (e) {
+      _log('绑定流程异常：$e');
+      onError('绑定未完成，请重试');
+    }
+
+    await disconnect();
+    return false;
+  }
+
+  Future<void> cancelPendingBind() async {
+    try {
+      if (_ctrlChar != null) {
+        await sendCtrl({'cmd': 'bind_cancel'});
+      }
+    } catch (_) {}
+    await disconnect();
+  }
+
+  Future<void> unbindDevice() async {
+    try {
+      if (isConnected && boundToken != null) {
+        _evtQueue.clear();
+        await sendCtrl({'cmd': 'unbind', 'token': boundToken});
+        await _waitForEvent({'unbind_ok'}, const Duration(seconds: 5)).catchError((_) => <String, dynamic>{});
+      }
+    } catch (_) {}
+    await _clearLocalBinding();
+    await disconnect();
+    connPhase = BleConnPhase.idle;
+    connDetail = '未绑定相框';
+    notifyListeners();
+  }
+
+  Future<bool> _connectDevice(BluetoothDevice device, {required bool verifyBinding}) async {
     _device = device;
     connPhase = BleConnPhase.connecting;
     connDetail = '正在连接 $deviceName…';
@@ -343,7 +575,6 @@ class InkFrameBleClient extends ChangeNotifier {
           autoConnect: false,
         );
 
-        // Give ESP32-C5 2M PHY / DLE / MTU LL handshake a moment to settle on iOS cold connect.
         await Future.delayed(Duration(milliseconds: Platform.isIOS ? 280 : 120));
 
         if (Platform.isAndroid) {
@@ -388,19 +619,36 @@ class InkFrameBleClient extends ChangeNotifier {
         _connSub = device.connectionState.listen((state) {
           if (state == BluetoothConnectionState.disconnected &&
               connPhase == BleConnPhase.ready) {
-            _handleDisconnect('蓝牙连接已断开');
+            _handleDisconnect('相框连接已断开');
           }
         });
 
-        connPhase = BleConnPhase.ready;
-        connDetail = '已连接';
-        _log('就绪！MTU=${device.mtuNow}B (attempt $attempt)');
         await refreshStatus();
-        if ((status?.authV ?? 0) >= 1) {
-          await _performHardwareAuth();
+
+        if (verifyBinding) {
+          if ((status?.bindV ?? 0) >= 1) {
+            _evtQueue.clear();
+            await sendCtrl({'cmd': 'bind_check', 'token': boundToken ?? ''});
+            final chk = await _waitForEvent({'bind_ok', 'bind_mismatch'}, const Duration(seconds: 8));
+            if (chk['evt'] != 'bind_ok') {
+              _log('绑定凭证不匹配，已自动清除本地旧绑定');
+              await _clearLocalBinding();
+              await disconnect();
+              connPhase = BleConnPhase.idle;
+              connDetail = '相框已重置或绑定其他手机，请重新绑定';
+              notifyListeners();
+              return false;
+            }
+          }
+          connPhase = BleConnPhase.ready;
+          connDetail = '已连接';
+          _log('已连接并验证绑定！MTU=${device.mtuNow}B (attempt $attempt)');
+          if ((status?.authV ?? 0) >= 1) {
+            await _performHardwareAuth();
+          }
+          notifyListeners();
         }
-        notifyListeners();
-        return;
+        return true;
       } catch (e) {
         lastErr = e;
         _log('连接尝试 $attempt 失败：$e${attempt == 1 ? '，自动重试…' : ''}');
@@ -414,6 +662,7 @@ class InkFrameBleClient extends ChangeNotifier {
     }
 
     _handleDisconnect('连接失败：$lastErr');
+    return false;
   }
 
   void _handleDisconnect(String reason) {
