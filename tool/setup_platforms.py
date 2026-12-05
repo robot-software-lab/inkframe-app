@@ -323,6 +323,11 @@ def patch_android():
 
 
 def patch_ios():
+    # CI-only: manual App Store signing (cert + profile are installed by the workflow).
+    sign_team = os.environ.get("INKFRAME_IOS_TEAM_ID", "").strip()
+    sign_profile = os.environ.get("INKFRAME_IOS_PROFILE_NAME", "").strip()
+    enable_signing = bool(sign_team and sign_profile)
+
     plist = ROOT / "ios/Runner/Info.plist"
     if plist.exists():
         txt = plist.read_text(encoding="utf-8")
@@ -359,6 +364,22 @@ def patch_ios():
             return f"PRODUCT_BUNDLE_IDENTIFIER = {IOS_BUNDLE_ID}{suffix};"
 
         px = re.sub(r"PRODUCT_BUNDLE_IDENTIFIER = ([^;]+);", _bundle, px)
+        if enable_signing:
+            # Target-level settings beat xcconfig, so write manual signing straight into the project.
+            px = re.sub(r"^[ \t]*(CODE_SIGN_STYLE|DEVELOPMENT_TEAM|PROVISIONING_PROFILE_SPECIFIER) = [^;]*;\n", "", px, flags=re.M)
+            px = re.sub(
+                rf"^([ \t]*)PRODUCT_BUNDLE_IDENTIFIER = {re.escape(IOS_BUNDLE_ID)};\n",
+                lambda m: (
+                    m.group(0)
+                    + f"{m.group(1)}CODE_SIGN_STYLE = Manual;\n"
+                    + f"{m.group(1)}DEVELOPMENT_TEAM = {sign_team};\n"
+                    + f'{m.group(1)}"CODE_SIGN_IDENTITY[sdk=iphoneos*]" = "Apple Distribution";\n'
+                    + f'{m.group(1)}PROVISIONING_PROFILE_SPECIFIER = "{sign_profile}";\n'
+                ),
+                px,
+                flags=re.M,
+            )
+            print("Wrote manual signing into", pbxproj)
         pbxproj.write_text(px, encoding="utf-8")
         print("Patched", pbxproj, "->", IOS_BUNDLE_ID)
 
@@ -376,6 +397,10 @@ def patch_ios():
         print("Patched", app_delegate)
 
     enable_entitlement = os.environ.get("INKFRAME_IOS_HOTSPOT_ENTITLEMENT", "").strip() == "1"
+    # Release signing for TestFlight / App Store (set by CI together with a distribution cert + profile).
+    sign_team = os.environ.get("INKFRAME_IOS_TEAM_ID", "").strip()
+    sign_profile = os.environ.get("INKFRAME_IOS_PROFILE_NAME", "").strip()
+    enable_signing = bool(sign_team and sign_profile)
     if enable_entitlement:
         ent = ROOT / "ios/Runner/Runner.entitlements"
         ent.write_text(IOS_HOTSPOT_ENTITLEMENTS, encoding="utf-8")
@@ -394,6 +419,14 @@ def patch_ios():
                 )
             if enable_entitlement and "CODE_SIGN_ENTITLEMENTS" not in xt:
                 xt += "CODE_SIGN_ENTITLEMENTS = Runner/Runner.entitlements\n"
+            if enable_signing and xcconfig_rel.endswith("Release.xcconfig") and "PROVISIONING_PROFILE_SPECIFIER" not in xt:
+                xt += (
+                    "\n// Manual App Store signing (CI only)\n"
+                    "CODE_SIGN_STYLE = Manual\n"
+                    f"DEVELOPMENT_TEAM = {sign_team}\n"
+                    "CODE_SIGN_IDENTITY = Apple Distribution\n"
+                    f"PROVISIONING_PROFILE_SPECIFIER = {sign_profile}\n"
+                )
             xp.write_text(xt, encoding="utf-8")
             print("Patched", xp)
 
