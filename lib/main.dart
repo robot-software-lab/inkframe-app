@@ -22,7 +22,7 @@ class InkFrameApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'InkFrame',
+      title: '墨兜',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         colorSchemeSeed: const Color(0xFF2563EB),
@@ -191,7 +191,7 @@ class _PhotoTransferTabState extends State<PhotoTransferTab> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('InkFrame', style: TextStyle(fontWeight: FontWeight.w600)),
+        title: const Text('墨兜', style: TextStyle(fontWeight: FontWeight.w600)),
         actions: [
           Padding(
             padding: const EdgeInsets.only(right: 12),
@@ -971,7 +971,7 @@ class _DeviceControlTabState extends State<DeviceControlTab> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       const Text(
-                        'InkFrame App v$kInkFrameAppVersion',
+                        '墨兜 v$kInkFrameAppVersion',
                         style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
                       ),
                       const SizedBox(height: 2),

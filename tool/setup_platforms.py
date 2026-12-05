@@ -251,6 +251,12 @@ IOS_HOTSPOT_ENTITLEMENTS = """<?xml version="1.0" encoding="UTF-8"?>
 """
 
 
+# Product identity (independent of any GitHub organisation / company name).
+APP_DISPLAY_NAME = "墨兜"                 # 桌面图标下显示的名字
+IOS_BUNDLE_ID = "app.inkpocket.ios"       # Apple 注册后不可更改
+ANDROID_APPLICATION_ID = "app.inkpocket"  # Android 包名（Play 上架后不可更改）
+
+
 def run(cmd):
     print("+", " ".join(cmd))
     subprocess.check_call(cmd, cwd=ROOT)
@@ -260,7 +266,7 @@ def patch_android():
     manifest = ROOT / "android/app/src/main/AndroidManifest.xml"
     if manifest.exists():
         txt = manifest.read_text(encoding="utf-8")
-        txt = re.sub(r'android:label="[^"]*"', 'android:label="InkFrame"', txt, count=1)
+        txt = re.sub(r'android:label="[^"]*"', f'android:label="{APP_DISPLAY_NAME}"', txt, count=1)
 
         perms = """
     <!-- InkFrame Network (Wi-Fi HTTP + Hotspot Specifier) & BLE 5.0 permissions -->
@@ -299,6 +305,9 @@ def patch_android():
             g = gp.read_text(encoding="utf-8")
             g = re.sub(r"minSdk\s*=\s*flutter\.minSdkVersion", "minSdk = 23", g)
             g = re.sub(r"minSdkVersion\s+flutter\.minSdkVersion", "minSdkVersion 23", g)
+            # applicationId is what stores/devices see; `namespace` (Kotlin package) stays internal.
+            g = re.sub(r'applicationId\s*=\s*"[^"]*"', f'applicationId = "{ANDROID_APPLICATION_ID}"', g)
+            g = re.sub(r'applicationId\s+"[^"]*"', f'applicationId "{ANDROID_APPLICATION_ID}"', g)
             gp.write_text(g, encoding="utf-8")
             print("Patched", gp)
 
@@ -308,7 +317,7 @@ def patch_android():
         for ma in matches:
             orig = ma.read_text(encoding="utf-8")
             m = re.search(r"^\s*package\s+([A-Za-z0-9_.]+)", orig, re.M)
-            pkg = m.group(1) if m else "com.robotsoftwarelab.inkframe_app"
+            pkg = m.group(1) if m else "app.inkpocket.inkframe_app"
             ma.write_text(ANDROID_MAIN_ACTIVITY_TMPL.format(package=pkg), encoding="utf-8")
             print("Patched", ma)
 
@@ -319,15 +328,15 @@ def patch_ios():
         txt = plist.read_text(encoding="utf-8")
         txt = re.sub(
             r"(<key>CFBundleDisplayName</key>\s*<string>)[^<]*(</string>)",
-            r"\1InkFrame\2",
+            lambda m: m.group(1) + APP_DISPLAY_NAME + m.group(2),
             txt,
         )
         additions = """\t<key>NSBluetoothAlwaysUsageDescription</key>
-\t<string>用于通过蓝牙 5.0 连接 InkFrame 六色墨水屏并发送图片或无线升级固件</string>
+\t<string>用于通过蓝牙连接你的墨兜相框，发送照片或无线升级固件</string>
 \t<key>NSBluetoothPeripheralUsageDescription</key>
-\t<string>用于通过蓝牙 5.0 连接 InkFrame 六色墨水屏</string>
+\t<string>用于通过蓝牙连接你的墨兜相框</string>
 \t<key>NSPhotoLibraryUsageDescription</key>
-\t<string>用于从相册选择照片并发送到 InkFrame 墨水屏</string>
+\t<string>用于从相册选择照片并发送到你的墨兜相框</string>
 \t<key>NSLocalNetworkUsageDescription</key>
 \t<string>用于通过局域网或设备热点高速传输图片与固件</string>
 \t<key>NSAppTransportSecurity</key>
@@ -340,6 +349,18 @@ def patch_ios():
             txt = txt.replace("</dict>\n</plist>", additions + "</dict>\n</plist>")
         plist.write_text(txt, encoding="utf-8")
         print("Patched", plist)
+
+    pbxproj = ROOT / "ios/Runner.xcodeproj/project.pbxproj"
+    if pbxproj.exists():
+        px = pbxproj.read_text(encoding="utf-8")
+
+        def _bundle(m):
+            suffix = ".RunnerTests" if m.group(1).endswith(".RunnerTests") else ""
+            return f"PRODUCT_BUNDLE_IDENTIFIER = {IOS_BUNDLE_ID}{suffix};"
+
+        px = re.sub(r"PRODUCT_BUNDLE_IDENTIFIER = ([^;]+);", _bundle, px)
+        pbxproj.write_text(px, encoding="utf-8")
+        print("Patched", pbxproj, "->", IOS_BUNDLE_ID)
 
     podfile = ROOT / "ios/Podfile"
     if podfile.exists():
@@ -381,7 +402,7 @@ def main():
     platforms = sys.argv[1] if len(sys.argv) > 1 else "android,ios"
     run([
         "flutter", "create",
-        "--org", "com.robotsoftwarelab",
+        "--org", "app.inkpocket",
         "--project-name", "inkframe_app",
         "--platforms", platforms,
         ".",
