@@ -337,9 +337,15 @@ jobs:
           set -euo pipefail
           mkdir -p "$HOME/.appstoreconnect/private_keys"
           echo "$P8" | base64 --decode > "$HOME/.appstoreconnect/private_keys/AuthKey_${KEY_ID}.p8"
-          xcrun altool --upload-app --type ios \
-            --file build/ios/ipa/*.ipa \
-            --apiKey "$KEY_ID" --apiIssuer "$ISSUER"
+          IPA="$(ls build/ios/ipa/*.ipa | head -n1)"
+          xcrun altool --upload-package "$IPA" \
+            --type ios \
+            --apple-id 6843436514 \
+            --bundle-id "${IOS_BUNDLE_ID}" \
+            --bundle-short-version-string "0.10.10" \
+            --bundle-version "${{ github.run_number }}" \
+            --apiKey "$KEY_ID" --apiIssuer "$ISSUER" \
+            --verbose
 
       - name: Cleanup credentials
         if: always()
