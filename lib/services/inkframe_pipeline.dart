@@ -524,7 +524,7 @@ class InkFramePipeline {
     }
 
     final canvas = img.Image(width: w, height: h, numChannels: 4);
-    img.fill(canvas, color: img.ColorRgba8(0xed, 0xf4, 0xee, 255));
+    img.fill(canvas, color: img.ColorRgba8(0xff, 0xff, 0xff, 255));
     img.compositeImage(canvas, innerCanvas, dstX: padX, dstY: padTop);
 
     if (options.fastMono) {
