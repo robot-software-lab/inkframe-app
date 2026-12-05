@@ -209,7 +209,7 @@ jobs:
     name: Sign & upload 墨兜 to TestFlight (Flutter + Rust Core)
     # Only for release tags or a manual run. Secrets are never exposed to fork pull requests.
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    runs-on: macos-15
+    runs-on: macos-26
     env:
       INKFRAME_IOS_HOTSPOT_ENTITLEMENT: "1"
       INKFRAME_IOS_TEAM_ID: UBP6X8GPP4
