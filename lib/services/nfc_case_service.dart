@@ -16,6 +16,8 @@ class NfcCaseConfig {
     required this.colorCount,
     required this.hasRed,
     required this.hasYellow,
+    required this.refreshScan,
+    required this.isCompress,
     required this.flipVertical,
     required this.pictureCapacity,
     required this.pinRequired,
@@ -33,12 +35,18 @@ class NfcCaseConfig {
   final int colorCount;
   final bool hasRed;
   final bool hasYellow;
+  /// A1[0]: 0 = vertical (column-major), 1 = horizontal (row-major)
+  final int refreshScan;
+  /// D1[0]: 1 = supports F0D3 LZO1x-1 block upload (required for >64KB panels like 528x768)
+  final bool isCompress;
   final bool flipVertical;
   final int pictureCapacity;
   final bool pinRequired;
   final bool isFourColorOverride;
   final bool recognizedFmsc;
   final String rawLog;
+
+  bool get isColumnMajor => refreshScan == 0;
 
   String get colorLabel {
     if (colorCount >= 4 || (hasRed && hasYellow)) return '4 色（黑/白/红/黄）';
@@ -56,7 +64,7 @@ class NfcCaseConfig {
     0x60: 'Jdf',
     0x70: 'Dke',
     0x80: 'Weixinnuo',
-    0xF0: 'Other',
+    0xF0: 'FMSC/CaseMuse',
   };
 
   static Uint8List _hexToBytes(String hex) {
@@ -80,11 +88,13 @@ class NfcCaseConfig {
     final rawLog = (map['log'] ?? '').toString();
 
     String mfg = '未知厂商';
-    int width = 240;
-    int height = 416;
+    int width = 528;
+    int height = 768;
     int colorCount = 4;
     bool hasRed = true;
     bool hasYellow = true;
+    int refreshScan = 0;
+    bool isCompress = true;
     int pictureCapacity = 1;
     bool recognized = false;
 
@@ -123,10 +133,13 @@ class NfcCaseConfig {
             width = (val[5] << 8) | val[6];
           }
         } else if (tag == 0xA1 && val.length >= 2) {
+          refreshScan = val[0];
           final cc = val[1] & 0x0F;
           if (cc >= 2 && cc <= 4) colorCount = cc;
         } else if (tag == 0xB1 && val.isNotEmpty) {
           pictureCapacity = val[0];
+        } else if (tag == 0xD1 && val.isNotEmpty) {
+          isCompress = val[0] != 0;
         }
       }
     }
@@ -161,8 +174,8 @@ class NfcCaseConfig {
       flipVertical = respEB[0] == 0x01;
     }
 
-    if (width < 64 || width > 1200) width = 240;
-    if (height < 64 || height > 1200) height = 416;
+    if (width < 64 || width > 1600) width = 528;
+    if (height < 64 || height > 1600) height = 768;
 
     return NfcCaseConfig(
       uid: uid,
@@ -174,6 +187,8 @@ class NfcCaseConfig {
       colorCount: colorCount,
       hasRed: hasRed,
       hasYellow: hasYellow,
+      refreshScan: refreshScan,
+      isCompress: isCompress,
       flipVertical: flipVertical,
       pictureCapacity: pictureCapacity,
       pinRequired: pinRequired,
@@ -193,7 +208,8 @@ class NfcCaseRenderOptions {
     this.hasYellow = true,
     this.coverFit = true,
     this.rotation = 0,
-    this.flipHorizontal = true,
+    this.columnMajor = true,
+    this.flipHorizontal = false,
     this.flipVertical = false,
   });
 
@@ -204,6 +220,7 @@ class NfcCaseRenderOptions {
   final bool hasYellow;
   final bool coverFit;
   final int rotation;
+  final bool columnMajor;
   final bool flipHorizontal;
   final bool flipVertical;
 }
@@ -229,7 +246,7 @@ class _RenderReq {
 }
 
 /// Top-level isolate worker: resize, Floyd-Steinberg serpentine dither to
-/// 4-color (B/W/Y/R) or 3-color or B/W, and pack FMSC 2bpp/1bpp wire bytes.
+/// 4-color (B/W/Y/R) or 3-color or B/W, and pack FMSC 2bpp wire bytes.
 NfcCaseRendered _renderNfcCaseWorker(_RenderReq req) {
   final opts = req.opts;
   img.Image? decoded = img.decodeImage(req.src);
@@ -346,19 +363,35 @@ NfcCaseRendered _renderNfcCaseWorker(_RenderReq req) {
     }
   }
 
-  // Pack wire bytes with panel flip flags (FMSC default requires horizontal flip)
+  // Pack wire bytes (2bpp, 4 pixels/byte, MSB first)
+  // columnMajor=true (A1 refresh_scan==0, e.g. CaseMuse 528x768): outer x=0..w-1, inner y=0..h-1
+  // columnMajor=false (A1 refresh_scan==1): outer y=0..h-1, inner x=0..w-1
   final packedLen = (n + 3) ~/ 4;
   final wire = Uint8List(packedLen);
   int pIdx = 0;
-  for (int y = 0; y < h; y++) {
-    final sy = opts.flipVertical ? (h - 1 - y) : y;
+  if (opts.columnMajor) {
     for (int x = 0; x < w; x++) {
       final sx = opts.flipHorizontal ? (w - 1 - x) : x;
-      final code = quant[sy * w + sx] & 0x03;
-      final bytePos = pIdx >> 2;
-      final shift = 6 - ((pIdx & 3) << 1);
-      wire[bytePos] |= (code << shift);
-      pIdx++;
+      for (int y = 0; y < h; y++) {
+        final sy = opts.flipVertical ? (h - 1 - y) : y;
+        final code = quant[sy * w + sx] & 0x03;
+        final bytePos = pIdx >> 2;
+        final shift = 6 - ((pIdx & 3) << 1);
+        wire[bytePos] |= (code << shift);
+        pIdx++;
+      }
+    }
+  } else {
+    for (int y = 0; y < h; y++) {
+      final sy = opts.flipVertical ? (h - 1 - y) : y;
+      for (int x = 0; x < w; x++) {
+        final sx = opts.flipHorizontal ? (w - 1 - x) : x;
+        final code = quant[sy * w + sx] & 0x03;
+        final bytePos = pIdx >> 2;
+        final shift = 6 - ((pIdx & 3) << 1);
+        wire[bytePos] |= (code << shift);
+        pIdx++;
+      }
     }
   }
 
@@ -386,6 +419,43 @@ class NfcCaseWriteResult {
 class NfcCaseService {
   static const MethodChannel _ch = MethodChannel('com.robotsoftwarelab.inkframe/nfc_case');
 
+  /// Encodes one block (<=2000 bytes) into a bit-exact valid LZO1x-1 stream
+  /// (verified against liblzo2 `lzo1x_decompress_safe`).
+  static Uint8List encodeLzo1xLiteralBlock(Uint8List block) {
+    final n = block.length;
+    if (n == 0) return Uint8List.fromList([0x11, 0x00, 0x00]);
+    final header = <int>[];
+    if (n <= 238) {
+      header.add(n + 17);
+    } else {
+      header.add(0x00);
+      int rem = n - 18;
+      while (rem > 255) {
+        header.add(0x00);
+        rem -= 255;
+      }
+      header.add(rem);
+    }
+    final out = Uint8List(header.length + n + 3);
+    out.setRange(0, header.length, header);
+    out.setRange(header.length, header.length + n, block);
+    out[header.length + n] = 0x11;
+    out[header.length + n + 1] = 0x00;
+    out[header.length + n + 2] = 0x00;
+    return out;
+  }
+
+  /// Splits raw framebuffer bytes into 2000-byte F0D3 LZO1x-1 blocks.
+  static List<Uint8List> encodeLzo1xBlocks(Uint8List wireBytes) {
+    const blockSize = 2000;
+    final blocks = <Uint8List>[];
+    for (int off = 0; off < wireBytes.length; off += blockSize) {
+      final end = (off + blockSize < wireBytes.length) ? off + blockSize : wireBytes.length;
+      blocks.add(encodeLzo1xLiteralBlock(wireBytes.sublist(off, end)));
+    }
+    return blocks;
+  }
+
   static Future<NfcCaseRendered> renderAsync(
     Uint8List src,
     NfcCaseRenderOptions opts,
@@ -408,12 +478,21 @@ class NfcCaseService {
     required Uint8List wireBytes,
     int section = 0,
     bool refreshAlt = true,
+    bool useLzo = true,
   }) async {
-    final raw = await _ch.invokeMethod<Map<Object?, Object?>>('writeCase', {
-      'bytes': wireBytes,
+    final useD3 = useLzo || wireBytes.length > 63750;
+    final Map<String, dynamic> args = {
       'section': section,
       'refreshAlt': refreshAlt,
-    });
+      'useLzo': useD3,
+    };
+    if (useD3) {
+      args['lzoBlocks'] = encodeLzo1xBlocks(wireBytes);
+    } else {
+      args['bytes'] = wireBytes;
+    }
+
+    final raw = await _ch.invokeMethod<Map<Object?, Object?>>('writeCase', args);
     if (raw == null) {
       return const NfcCaseWriteResult(ok: false, message: '未收到 NFC 响应', log: '');
     }

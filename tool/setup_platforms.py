@@ -78,20 +78,22 @@ class MainActivity : FlutterActivity() {{
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, nfcChannelName)
             .setMethodCallHandler {{ call, result ->
                 when (call.method) {{
-                    "probeCase" -> startNfcSession("probe", null, 0, true, result)
+                    "probeCase" -> startNfcSession("probe", null, null, 0, true, result)
                     "writeCase" -> {{
                         val bytes = call.argument<ByteArray>("bytes")
+                        val rawBlocks = call.argument<List<Any>>("lzoBlocks")
+                        val lzoBlocks = rawBlocks?.mapNotNull {{ it as? ByteArray }}
                         val section = call.argument<Int>("section") ?: 0
                         val refreshAlt = call.argument<Boolean>("refreshAlt") ?: true
-                        if (bytes == null || bytes.isEmpty()) {{
+                        if ((lzoBlocks == null || lzoBlocks.isEmpty()) && (bytes == null || bytes.isEmpty())) {{
                             result.success(mapOf("ok" to false, "message" to "图片数据为空", "log" to ""))
                         }} else {{
-                            startNfcSession("write", bytes, section, refreshAlt, result)
+                            startNfcSession("write", bytes, lzoBlocks, section, refreshAlt, result)
                         }}
                     }}
                     "refreshOnly" -> {{
                         val refreshAlt = call.argument<Boolean>("refreshAlt") ?: true
-                        startNfcSession("refresh", null, 0, refreshAlt, result)
+                        startNfcSession("refresh", null, null, 0, refreshAlt, result)
                     }}
                     "cancelNfc" -> {{
                         stopNfcReader()
@@ -134,6 +136,7 @@ class MainActivity : FlutterActivity() {{
     private fun startNfcSession(
         mode: String,
         imageBytes: ByteArray?,
+        lzoBlocks: List<ByteArray>?,
         section: Int,
         refreshAlt: Boolean,
         result: MethodChannel.Result
@@ -153,7 +156,7 @@ class MainActivity : FlutterActivity() {{
 
         val flags = NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK
         adapter.enableReaderMode(this, {{ tag: Tag ->
-            handleNfcTag(tag, mode, imageBytes, section, refreshAlt)
+            handleNfcTag(tag, mode, imageBytes, lzoBlocks, section, refreshAlt)
         }}, flags, null)
     }}
 
@@ -161,6 +164,7 @@ class MainActivity : FlutterActivity() {{
         tag: Tag,
         mode: String,
         imageBytes: ByteArray?,
+        lzoBlocks: List<ByteArray>?,
         section: Int,
         refreshAlt: Boolean
     ) {{
@@ -205,30 +209,63 @@ class MainActivity : FlutterActivity() {{
                     "respEB" to bytesToHex(rEB),
                     "log" to sb.toString()
                 ))
-            }} else if (mode == "write" && imageBytes != null) {{
+            }} else if (mode == "write" && (!lzoBlocks.isNullOrEmpty() || imageBytes != null)) {{
                 val chunkSize = 250
-                var offset = 0
-                var seq = 0
-                while (offset < imageBytes.size) {{
-                    val end = minOf(offset + chunkSize, imageBytes.size)
-                    val len = end - offset
-                    val apdu = ByteArray(5 + len)
-                    apdu[0] = 0xF0.toByte()
-                    apdu[1] = 0xD2.toByte()
-                    apdu[2] = (section and 0x7F).toByte()
-                    apdu[3] = (seq and 0xFF).toByte()
-                    apdu[4] = len.toByte()
-                    System.arraycopy(imageBytes, offset, apdu, 5, len)
-                    val resp = iso.transceive(apdu)
-                    if (resp.size < 2 || resp[resp.size - 2] != 0x90.toByte() || resp[resp.size - 1] != 0x00.toByte()) {{
-                        sb.appendLine("F0D2 seq=$seq FAILED -> ${{bytesToHex(resp)}}")
-                        finishNfc(mapOf("ok" to false, "message" to "写入第 $seq 包失败 (${{bytesToHex(resp)}})", "log" to sb.toString()))
-                        return
+                if (!lzoBlocks.isNullOrEmpty()) {{
+                    var totalSub = 0
+                    for (bIdx in lzoBlocks.indices) {{
+                        val blk = lzoBlocks[bIdx]
+                        var off = 0
+                        var subIdx = 0
+                        while (off < blk.size) {{
+                            val end = minOf(off + chunkSize, blk.size)
+                            val len = end - off
+                            val isLast = if (end == blk.size) 1 else 0
+                            val apdu = ByteArray(7 + len)
+                            apdu[0] = 0xF0.toByte()
+                            apdu[1] = 0xD3.toByte()
+                            apdu[2] = (section and 0x7F).toByte()
+                            apdu[3] = isLast.toByte()
+                            apdu[4] = (len + 2).toByte()
+                            apdu[5] = (bIdx and 0xFF).toByte()
+                            apdu[6] = (subIdx and 0xFF).toByte()
+                            System.arraycopy(blk, off, apdu, 7, len)
+                            val resp = iso.transceive(apdu)
+                            if (resp.size < 2 || resp[resp.size - 2] != 0x90.toByte() || resp[resp.size - 1] != 0x00.toByte()) {{
+                                sb.appendLine("F0D3 blk=$bIdx sub=$subIdx FAILED -> ${{bytesToHex(resp)}}")
+                                finishNfc(mapOf("ok" to false, "message" to "写入第 $bIdx 块失败 (${{bytesToHex(resp)}})", "log" to sb.toString()))
+                                return
+                            }}
+                            off = end
+                            subIdx++
+                            totalSub++
+                        }}
                     }}
-                    offset = end
-                    seq++
+                    sb.appendLine("F0D3 OK (${{lzoBlocks.size}} blocks, $totalSub subchunks)")
+                }} else if (imageBytes != null) {{
+                    var offset = 0
+                    var seq = 0
+                    while (offset < imageBytes.size) {{
+                        val end = minOf(offset + chunkSize, imageBytes.size)
+                        val len = end - offset
+                        val apdu = ByteArray(5 + len)
+                        apdu[0] = 0xF0.toByte()
+                        apdu[1] = 0xD2.toByte()
+                        apdu[2] = (section and 0x7F).toByte()
+                        apdu[3] = (seq and 0xFF).toByte()
+                        apdu[4] = len.toByte()
+                        System.arraycopy(imageBytes, offset, apdu, 5, len)
+                        val resp = iso.transceive(apdu)
+                        if (resp.size < 2 || resp[resp.size - 2] != 0x90.toByte() || resp[resp.size - 1] != 0x00.toByte()) {{
+                            sb.appendLine("F0D2 seq=$seq FAILED -> ${{bytesToHex(resp)}}")
+                            finishNfc(mapOf("ok" to false, "message" to "写入第 $seq 包失败 (${{bytesToHex(resp)}})", "log" to sb.toString()))
+                            return
+                        }}
+                        offset = end
+                        seq++
+                    }}
+                    sb.appendLine("F0D2 OK ($seq chunks, ${{imageBytes.size}} bytes)")
                 }}
-                sb.appendLine("F0D2 OK ($seq chunks, ${{imageBytes.size}} bytes)")
                 val refCmd = if (refreshAlt) "F0D4850000" else "F0D4050000"
                 val refResp = tx(hexToBytes(refCmd), "REFRESH")
                 // Poll F0DE until idle or timeout
@@ -377,6 +414,7 @@ final class NfcCaseManager: NSObject, NFCTagReaderSessionDelegate {
   private var pendingResult: FlutterResult?
   private var mode: String = "probe"
   private var imageBytes: Data = Data()
+  private var lzoBlocks: [Data] = []
   private var section: Int = 0
   private var refreshAlt: Bool = true
   private var finished = false
@@ -384,6 +422,7 @@ final class NfcCaseManager: NSObject, NFCTagReaderSessionDelegate {
   func start(
     mode: String,
     bytes: Data?,
+    lzoBlocks: [Data]?,
     section: Int,
     refreshAlt: Bool,
     result: @escaping FlutterResult
@@ -395,6 +434,7 @@ final class NfcCaseManager: NSObject, NFCTagReaderSessionDelegate {
     session?.invalidate()
     self.mode = mode
     self.imageBytes = bytes ?? Data()
+    self.lzoBlocks = lzoBlocks ?? []
     self.section = section
     self.refreshAlt = refreshAlt
     self.pendingResult = result
@@ -513,32 +553,69 @@ final class NfcCaseManager: NSObject, NFCTagReaderSessionDelegate {
             "log": logs.joined(separator: "\\n")
           ])
         } else if self.mode == "write" {
-          let total = self.imageBytes.count
           let chunkSize = 250
-          var offset = 0
-          var seq = 0
           do {
-            while offset < total {
-              let end = min(offset + chunkSize, total)
-              let chunk = self.imageBytes.subdata(in: offset..<end)
-              var apdu = Data([0xF0, 0xD2, UInt8(self.section & 0x7F), UInt8(seq & 0xFF), UInt8(chunk.count)])
-              apdu.append(chunk)
-              let (_, sw1, sw2) = try self.transceive(tag, apdu)
-              if sw1 != 0x90 || sw2 != 0x00 {
-                let swHex = String(format: "%02X%02X", sw1, sw2)
-                logs.append("F0D2 seq=\\(seq) FAILED SW=\\(swHex)")
-                session.invalidate(errorMessage: "写入第 \\(seq) 包失败 (\\(swHex))")
-                self.complete(["ok": false, "message": "写入第 \\(seq) 包失败 (\\(swHex))", "log": logs.joined(separator: "\\n")])
-                return
-              }
-              offset = end
-              seq += 1
-              if seq % 8 == 0 || offset == total {
-                let pct = Int(Double(offset) * 100.0 / Double(max(1, total)))
+            if !self.lzoBlocks.isEmpty {
+              let nBlocks = self.lzoBlocks.count
+              var totalSub = 0
+              for (bIdx, blk) in self.lzoBlocks.enumerated() {
+                var off = 0
+                var subIdx = 0
+                while off < blk.count {
+                  let end = min(off + chunkSize, blk.count)
+                  let sub = blk.subdata(in: off..<end)
+                  let isLast: UInt8 = (end == blk.count) ? 1 : 0
+                  var apdu = Data([
+                    0xF0, 0xD3,
+                    UInt8(self.section & 0x7F),
+                    isLast,
+                    UInt8(sub.count + 2),
+                    UInt8(bIdx & 0xFF),
+                    UInt8(subIdx & 0xFF),
+                  ])
+                  apdu.append(sub)
+                  let (_, sw1, sw2) = try self.transceive(tag, apdu)
+                  if sw1 != 0x90 || sw2 != 0x00 {
+                    let swHex = String(format: "%02X%02X", sw1, sw2)
+                    logs.append("F0D3 blk=\\(bIdx) sub=\\(subIdx) FAILED SW=\\(swHex)")
+                    session.invalidate(errorMessage: "写入第 \\(bIdx) 块失败 (\\(swHex))")
+                    self.complete(["ok": false, "message": "写入第 \\(bIdx) 块失败 (\\(swHex))", "log": logs.joined(separator: "\\n")])
+                    return
+                  }
+                  off = end
+                  subIdx += 1
+                  totalSub += 1
+                }
+                let pct = Int(Double(bIdx + 1) * 100.0 / Double(max(1, nBlocks)))
                 session.alertMessage = "正在写入手机壳 \\(pct)%… 请勿移开"
               }
+              logs.append("F0D3 OK (\\(nBlocks) blocks, \\(totalSub) subchunks)")
+            } else {
+              let total = self.imageBytes.count
+              var offset = 0
+              var seq = 0
+              while offset < total {
+                let end = min(offset + chunkSize, total)
+                let chunk = self.imageBytes.subdata(in: offset..<end)
+                var apdu = Data([0xF0, 0xD2, UInt8(self.section & 0x7F), UInt8(seq & 0xFF), UInt8(chunk.count)])
+                apdu.append(chunk)
+                let (_, sw1, sw2) = try self.transceive(tag, apdu)
+                if sw1 != 0x90 || sw2 != 0x00 {
+                  let swHex = String(format: "%02X%02X", sw1, sw2)
+                  logs.append("F0D2 seq=\\(seq) FAILED SW=\\(swHex)")
+                  session.invalidate(errorMessage: "写入第 \\(seq) 包失败 (\\(swHex))")
+                  self.complete(["ok": false, "message": "写入第 \\(seq) 包失败 (\\(swHex))", "log": logs.joined(separator: "\\n")])
+                  return
+                }
+                offset = end
+                seq += 1
+                if seq % 8 == 0 || offset == total {
+                  let pct = Int(Double(offset) * 100.0 / Double(max(1, total)))
+                  session.alertMessage = "正在写入手机壳 \\(pct)%… 请勿移开"
+                }
+              }
+              logs.append("F0D2 OK (\\(seq) chunks, \\(total) bytes)")
             }
-            logs.append("F0D2 OK (\\(seq) chunks, \\(total) bytes)")
             session.alertMessage = "传输完成，正在刷新墨水屏（约 12 秒）… 请保持贴合"
             let refHex = self.refreshAlt ? "F0D4850000" : "F0D4050000"
             let refResp = txHex(refHex, "REFRESH")
@@ -630,21 +707,25 @@ final class NfcCaseManager: NSObject, NFCTagReaderSessionDelegate {
       guard let self = self else { return }
       switch call.method {
       case "probeCase":
-        self.nfcManager.start(mode: "probe", bytes: nil, section: 0, refreshAlt: true, result: result)
+        self.nfcManager.start(mode: "probe", bytes: nil, lzoBlocks: nil, section: 0, refreshAlt: true, result: result)
       case "writeCase":
         let args = call.arguments as? [String: Any]
         let typed = args?["bytes"] as? FlutterStandardTypedData
+        let rawBlocks = args?["lzoBlocks"] as? [FlutterStandardTypedData]
+        let blocks = rawBlocks?.map { $0.data }
         let section = args?["section"] as? Int ?? 0
         let refreshAlt = args?["refreshAlt"] as? Bool ?? true
-        guard let data = typed?.data, !data.isEmpty else {
+        let hasBlocks = (blocks?.isEmpty == false)
+        let hasBytes = (typed?.data.isEmpty == false)
+        guard hasBlocks || hasBytes else {
           result(["ok": false, "message": "图片数据为空", "log": ""])
           return
         }
-        self.nfcManager.start(mode: "write", bytes: data, section: section, refreshAlt: refreshAlt, result: result)
+        self.nfcManager.start(mode: "write", bytes: typed?.data, lzoBlocks: blocks, section: section, refreshAlt: refreshAlt, result: result)
       case "refreshOnly":
         let args = call.arguments as? [String: Any]
         let refreshAlt = args?["refreshAlt"] as? Bool ?? true
-        self.nfcManager.start(mode: "refresh", bytes: nil, section: 0, refreshAlt: refreshAlt, result: result)
+        self.nfcManager.start(mode: "refresh", bytes: nil, lzoBlocks: nil, section: 0, refreshAlt: refreshAlt, result: result)
       case "cancelNfc":
         self.nfcManager.cancel()
         result(nil)
