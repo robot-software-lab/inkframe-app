@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:image/image.dart' as img;
@@ -247,7 +248,7 @@ class NfcCaseRenderOptions {
     this.colorCount = 4,
     this.hasRed = true,
     this.hasYellow = true,
-    this.coverFit = false,
+    this.coverFit = true,
     this.rotation = 0,
     this.columnMajor = true,
     this.flipHorizontal = false,
@@ -304,22 +305,39 @@ NfcCaseRendered _renderNfcCaseWorker(_RenderReq req) {
   final canvas = img.Image(width: w, height: h);
   img.fill(canvas, color: img.ColorRgb8(255, 255, 255));
 
-  final scaleX = w / decoded.width;
-  final scaleY = h / decoded.height;
+  // Strict uniform aspect-ratio scaling (NEVER stretch X/Y independently):
+  // - coverFit=true: scale uniformly to cover target, then center-crop with copyCrop (zero border)
+  // - coverFit=false: scale uniformly to fit inside target, centered with white margin
   final scale = opts.coverFit
-      ? (scaleX > scaleY ? scaleX : scaleY)
-      : (scaleX < scaleY ? scaleX : scaleY);
-  final nw = (decoded.width * scale).round().clamp(1, 4096);
-  final nh = (decoded.height * scale).round().clamp(1, 4096);
+      ? math.max(w / decoded.width, h / decoded.height)
+      : math.min(w / decoded.width, h / decoded.height);
+  final nw = math.max(1, (decoded.width * scale).round());
+  final nh = math.max(1, (decoded.height * scale).round());
+  final interp = (nw < decoded.width || nh < decoded.height)
+      ? img.Interpolation.average
+      : img.Interpolation.cubic;
   final resized = img.copyResize(
     decoded,
     width: nw,
     height: nh,
-    interpolation: img.Interpolation.cubic,
+    interpolation: interp,
   );
-  final ox = (w - nw) ~/ 2;
-  final oy = (h - nh) ~/ 2;
-  img.compositeImage(canvas, resized, dstX: ox, dstY: oy);
+  if (opts.coverFit) {
+    final cropX = ((nw - w) / 2).round().clamp(0, math.max(0, nw - w)).toInt();
+    final cropY = ((nh - h) / 2).round().clamp(0, math.max(0, nh - h)).toInt();
+    final cropped = img.copyCrop(
+      resized,
+      x: cropX,
+      y: cropY,
+      width: math.min(w, resized.width - cropX),
+      height: math.min(h, resized.height - cropY),
+    );
+    img.compositeImage(canvas, cropped, dstX: 0, dstY: 0);
+  } else {
+    final ox = ((w - nw) / 2).round();
+    final oy = ((h - nh) / 2).round();
+    img.compositeImage(canvas, resized, dstX: ox, dstY: oy, dstW: nw, dstH: nh);
+  }
 
   // Palette indices matching FMSC 4-color wire encoding:
   // 0b00=Black, 0b01=White, 0b10=Yellow, 0b11=Red

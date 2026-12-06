@@ -127,7 +127,7 @@ class _PhotoTransferTabState extends State<PhotoTransferTab> {
   InkFrameRenderedFrame? _rendered;
   bool _rendering = false;
   bool _showOriginal = false;
-  bool _coverFit = false;
+  bool _coverFit = true;
   int _rotation = 0;
   String? _localError;
 
@@ -335,8 +335,8 @@ class _PhotoTransferTabState extends State<PhotoTransferTab> {
                         setState(() => _coverFit = !_coverFit);
                         _reRender();
                       },
-                icon: Icon(_coverFit ? Icons.fit_screen : Icons.crop_free, size: 18),
-                label: Text(_coverFit ? '铺满' : '留白'),
+                icon: Icon(_coverFit ? Icons.crop : Icons.fit_screen, size: 18),
+                label: Text(_coverFit ? '无白边裁切' : '完整留白'),
               ),
             ],
           ),

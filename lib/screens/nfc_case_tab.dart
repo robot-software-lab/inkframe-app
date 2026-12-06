@@ -21,7 +21,7 @@ class _NfcCaseTabState extends State<NfcCaseTab> {
   bool _rendering = false;
   bool _writing = false;
   bool _showOriginal = false;
-  bool _coverFit = false;
+  bool _coverFit = true;
   bool _columnMajor = true;
   bool _flipHorizontal = false;
   bool _flipVertical = false;
@@ -391,7 +391,7 @@ class _NfcCaseTabState extends State<NfcCaseTab> {
                 label: const Text('旋转'),
               ),
               FilterChip(
-                label: Text(_coverFit ? '满屏裁剪' : '完整留白'),
+                label: Text(_coverFit ? '无白边裁切' : '完整留白'),
                 selected: _coverFit,
                 onSelected: busy
                     ? null

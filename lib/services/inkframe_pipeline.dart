@@ -97,7 +97,7 @@ class InkFrameRenderOptions {
     this.colorMode = InkFrameColorMode.lut102,
     this.preset = InkFrameTonePreset.r222,
     this.kernel = InkFrameDitherKernel.floydSteinberg,
-    this.fitMode = InkFrameFitMode.contain,
+    this.fitMode = InkFrameFitMode.cover,
     this.denoise = InkFrameDenoiseLevel.balanced,
     this.grayscale = false,
     this.rotation = 0,
