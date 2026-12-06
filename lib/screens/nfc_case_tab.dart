@@ -21,7 +21,7 @@ class _NfcCaseTabState extends State<NfcCaseTab> {
   bool _rendering = false;
   bool _writing = false;
   bool _showOriginal = false;
-  bool _coverFit = true;
+  bool _coverFit = false;
   bool _columnMajor = true;
   bool _flipHorizontal = false;
   bool _flipVertical = false;

@@ -247,7 +247,7 @@ class NfcCaseRenderOptions {
     this.colorCount = 4,
     this.hasRed = true,
     this.hasYellow = true,
-    this.coverFit = true,
+    this.coverFit = false,
     this.rotation = 0,
     this.columnMajor = true,
     this.flipHorizontal = false,
