@@ -348,6 +348,8 @@ def patch_ios():
 \t<string>用于在传输照片时获取当前连接的设备热点信息</string>
 \t<key>NSLocalNetworkUsageDescription</key>
 \t<string>用于通过局域网或设备热点高速传输图片与固件</string>
+\t<key>ITSAppUsesNonExemptEncryption</key>
+\t<false/>
 \t<key>NSAppTransportSecurity</key>
 \t<dict>
 \t\t<key>NSAllowsLocalNetworking</key>

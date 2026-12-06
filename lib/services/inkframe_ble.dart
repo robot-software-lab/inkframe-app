@@ -1008,21 +1008,7 @@ class InkFrameBleClient extends ChangeNotifier {
             _log('${passTag}RLE 压缩：${frameBytes.length}B → ${comp.length}B (${(100.0 * comp.length / frameBytes.length).toStringAsFixed(1)}%)');
           }
         }
-        if (!fastMono &&
-            passIdx >= 1 &&
-            supportsAuth &&
-            hardwareVerified &&
-            _authNonce != null &&
-            _authMacAscii != null) {
-          wireBytes = InkFrameCoreFfi.cryptBlePass(
-            nonce: _authNonce!,
-            macAscii: _authMacAscii!,
-            passIdx: wirePass,
-            payload: wireBytes,
-          );
-          beginCmd['enc_s'] = true;
-        }
-
+        // Keep HMAC-SHA256 hardware auth (_performHardwareAuth); send plain RLE pixel frames (no custom stream cipher).
         await sendCtrl(beginCmd);
         final ready = await _waitForEvent({'ready'}, const Duration(seconds: 10));
         if (ready['evt'] != 'ready') {
@@ -1181,21 +1167,7 @@ class InkFrameBleClient extends ChangeNotifier {
         beginCmd['cbytes'] = comp.length;
       }
     }
-    if (!fastMono &&
-        passIdx >= 1 &&
-        supportsAuth &&
-        hardwareVerified &&
-        _authNonce != null &&
-        _authMacAscii != null) {
-      wireBytes = InkFrameCoreFfi.cryptBlePass(
-        nonce: _authNonce!,
-        macAscii: _authMacAscii!,
-        passIdx: wirePass,
-        payload: wireBytes,
-      );
-      beginCmd['enc_s'] = true;
-    }
-
+    // Keep HMAC-SHA256 hardware auth; send plain RLE pixel frames (no custom stream cipher).
     await sendCtrl(beginCmd);
     final ready = await _waitForEvent({'ready'}, const Duration(seconds: 10));
     if (ready['evt'] != 'ready') {
