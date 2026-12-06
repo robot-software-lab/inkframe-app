@@ -30,20 +30,38 @@ class _NfcCaseTabState extends State<NfcCaseTab> {
   bool _refreshAlt = true;
   int _rotation = 0;
 
-  // Resolution preset: 'auto' uses probed config, default 528x768 (CaseMuse AiCase Pro)
+  // Resolution preset: 'auto' uses auto-detected screen geometry from NFC probe
   String _preset = 'auto';
   static const Map<String, List<int>> _presets = {
     'auto': [528, 768],
-    '528x768': [528, 768], // CaseMuse AiCase Pro NFC 4-color
-    '240x416': [240, 416], // 3.7" GDEM037F51 4-color
-    '200x320': [200, 320], // 3.1" compact NFC case
-    '400x600': [400, 600], // 4.0" NFC case
-    '128x296': [128, 296], // 2.9" NFC badge
+    '528x768': [528, 768],
+    '400x600': [400, 600],
+    '240x416': [240, 416],
+    '200x320': [200, 320],
+    '128x296': [128, 296],
   };
 
   String? _statusMsg;
   bool _statusIsError = false;
   String _debugLog = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _loadSavedConfig();
+  }
+
+  Future<void> _loadSavedConfig() async {
+    final saved = await NfcCaseService.loadSavedConfig();
+    if (!mounted || saved == null) return;
+    setState(() {
+      _caseConfig = saved;
+      _columnMajor = saved.isColumnMajor;
+      _flipHorizontal = !saved.isColumnMajor;
+      _flipVertical = saved.flipVertical;
+      _useLzo = saved.isCompress || (saved.width * saved.height ~/ 4 > 63750);
+    });
+  }
 
   int get _targetW {
     if (_preset == 'auto' && _caseConfig != null) return _caseConfig!.width;
@@ -69,9 +87,13 @@ class _NfcCaseTabState extends State<NfcCaseTab> {
     });
     try {
       final cfg = await NfcCaseService.probeCase();
+      if (cfg.recognizedFmsc) {
+        await NfcCaseService.saveConfig(cfg);
+      }
       if (!mounted) return;
       setState(() {
         _caseConfig = cfg;
+        _preset = 'auto';
         _columnMajor = cfg.isColumnMajor;
         _flipHorizontal = !cfg.isColumnMajor;
         _flipVertical = cfg.flipVertical;
@@ -80,8 +102,8 @@ class _NfcCaseTabState extends State<NfcCaseTab> {
         _probing = false;
         _statusIsError = false;
         _statusMsg = cfg.recognizedFmsc
-            ? '已识别 ${cfg.manufacturerName} · ${cfg.width}×${cfg.height} · ${cfg.colorLabel} · ${cfg.isColumnMajor ? "按列扫描" : "按行扫描"}'
-            : '已读到 ISO 7816 标签（UID ${cfg.uid}），未返回标准 FMSC 配置，请查看下方日志';
+            ? '已自动适配 ${cfg.width}×${cfg.height} · ${cfg.colorLabel} · ${cfg.isColumnMajor ? "按列扫描" : "按行扫描"}'
+            : '已读到 ISO 7816 标签（UID ${cfg.uid}），未返回标准配置，请查看下方日志';
       });
       if (_sourceBytes != null) {
         await _reRender();
@@ -146,10 +168,22 @@ class _NfcCaseTabState extends State<NfcCaseTab> {
   Future<void> _writeNow() async {
     final r = _rendered;
     if (r == null || _writing || _probing) return;
+    // If never probed any NFC screen yet and in auto mode, probe first to guarantee exact screen size
+    if (_caseConfig == null && _preset == 'auto') {
+      await _probeCase();
+      if (!mounted) return;
+      if (_caseConfig != null && _caseConfig!.recognizedFmsc) {
+        setState(() {
+          _statusIsError = false;
+          _statusMsg = '已自动适配 ${_caseConfig!.width}×${_caseConfig!.height}（${_caseConfig!.colorLabel}），请再次点击下方按钮贴近写入';
+        });
+      }
+      return;
+    }
     setState(() {
       _writing = true;
       _statusIsError = false;
-      _statusMsg = '请将手机顶部紧贴手机壳不要移开（传输 + 刷新约 18 秒）…';
+      _statusMsg = '请将手机顶部紧贴 NFC 墨水屏不要移开（传输 + 刷新约 18 秒）…';
     });
     try {
       final res = await NfcCaseService.writeCase(
@@ -225,8 +259,8 @@ class _NfcCaseTabState extends State<NfcCaseTab> {
                       Expanded(
                         child: Text(
                           cfg != null
-                              ? '${cfg.manufacturerName} · ${cfg.width}×${cfg.height} · ${cfg.colorLabel}'
-                              : '已适配 CaseMuse AiCase Pro（528×768 · 4 色）等 NFC 壳',
+                              ? '${cfg.width}×${cfg.height} · ${cfg.colorLabel}'
+                              : '支持各类标准 NFC 墨水屏手机壳与铭牌（自动适配尺寸与色盘）',
                           style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
                         ),
                       ),
@@ -235,13 +269,13 @@ class _NfcCaseTabState extends State<NfcCaseTab> {
                   if (cfg != null) ...[
                     const SizedBox(height: 6),
                     Text(
-                      'UID: ${cfg.uid} · ${cfg.isColumnMajor ? "按列扫描" : "按行扫描"} · ${cfg.isCompress ? "F0D3 LZO" : "F0D2 RAW"} · 槽位: ${cfg.pictureCapacity}',
+                      'UID: ${cfg.uid} · ${cfg.isColumnMajor ? "按列扫描" : "按行扫描"} · ${cfg.isCompress ? "LZO 分块" : "RAW 直写"} · 槽位: ${cfg.pictureCapacity}',
                       style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
                     ),
                   ] else ...[
                     const SizedBox(height: 4),
                     Text(
-                      '可直接选图贴壳写入，也可点右上角「识别手机壳」自动读取型号参数。',
+                      '首次使用点右上角「识别手机壳」（或直接点写入）即可自动读取任意屏幕尺寸并记住参数。',
                       style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
                     ),
                   ],
@@ -434,11 +468,11 @@ class _NfcCaseTabState extends State<NfcCaseTab> {
                   DropdownButton<String>(
                     value: _preset,
                     items: const [
-                      DropdownMenuItem(value: 'auto', child: Text('自动识别（默认 528×768）')),
-                      DropdownMenuItem(value: '528x768', child: Text('528 × 768（CaseMuse Pro）')),
-                      DropdownMenuItem(value: '240x416', child: Text('240 × 416（3.7 寸 4 色）')),
-                      DropdownMenuItem(value: '200x320', child: Text('200 × 320（3.1 寸）')),
+                      DropdownMenuItem(value: 'auto', child: Text('自动适配（推荐）')),
+                      DropdownMenuItem(value: '528x768', child: Text('528 × 768（大屏 4 色）')),
                       DropdownMenuItem(value: '400x600', child: Text('400 × 600（4.0 寸）')),
+                      DropdownMenuItem(value: '240x416', child: Text('240 × 416（3.7 寸）')),
+                      DropdownMenuItem(value: '200x320', child: Text('200 × 320（3.1 寸）')),
                       DropdownMenuItem(value: '128x296', child: Text('128 × 296（2.9 寸）')),
                     ],
                     onChanged: busy
@@ -454,7 +488,7 @@ class _NfcCaseTabState extends State<NfcCaseTab> {
               SwitchListTile(
                 dense: true,
                 contentPadding: EdgeInsets.zero,
-                title: const Text('按列扫描（CaseMuse 竖向显存）', style: TextStyle(fontSize: 13)),
+                title: const Text('按列扫描（竖向显存）', style: TextStyle(fontSize: 13)),
                 value: _columnMajor,
                 onChanged: busy
                     ? null

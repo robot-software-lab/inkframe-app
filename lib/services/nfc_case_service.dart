@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:image/image.dart' as img;
+import 'package:shared_preferences/shared_preferences.dart';
 
-/// FMSC / ISO-7816 passive NFC E-Ink phone case protocol (CaseMuse AiCase Pro /
-/// IPTAG / 4-color & 3-color & B/W NFC E-Ink displays).
+/// Standard ISO-7816 / FMSC passive NFC E-Ink display protocol
+/// (auto-adapts to any 2-color / 3-color / 4-color screen resolution & scan order).
 class NfcCaseConfig {
   const NfcCaseConfig({
     required this.uid,
@@ -64,8 +66,47 @@ class NfcCaseConfig {
     0x60: 'Jdf',
     0x70: 'Dke',
     0x80: 'Weixinnuo',
-    0xF0: 'FMSC/CaseMuse',
+    0xF0: '标准 NFC 墨水屏',
   };
+
+  Map<String, dynamic> toJson() => {
+        'uid': uid,
+        'historicalBytes': historicalBytes,
+        'initialAid': initialAid,
+        'manufacturerName': manufacturerName,
+        'width': width,
+        'height': height,
+        'colorCount': colorCount,
+        'hasRed': hasRed,
+        'hasYellow': hasYellow,
+        'refreshScan': refreshScan,
+        'isCompress': isCompress,
+        'flipVertical': flipVertical,
+        'pictureCapacity': pictureCapacity,
+        'pinRequired': pinRequired,
+        'isFourColorOverride': isFourColorOverride,
+        'recognizedFmsc': recognizedFmsc,
+      };
+
+  factory NfcCaseConfig.fromJson(Map<String, dynamic> j) => NfcCaseConfig(
+        uid: (j['uid'] ?? '').toString(),
+        historicalBytes: (j['historicalBytes'] ?? '').toString(),
+        initialAid: (j['initialAid'] ?? '').toString(),
+        manufacturerName: (j['manufacturerName'] ?? '标准 NFC 墨水屏').toString(),
+        width: (j['width'] as num?)?.toInt() ?? 528,
+        height: (j['height'] as num?)?.toInt() ?? 768,
+        colorCount: (j['colorCount'] as num?)?.toInt() ?? 4,
+        hasRed: j['hasRed'] != false,
+        hasYellow: j['hasYellow'] != false,
+        refreshScan: (j['refreshScan'] as num?)?.toInt() ?? 0,
+        isCompress: j['isCompress'] != false,
+        flipVertical: j['flipVertical'] == true,
+        pictureCapacity: (j['pictureCapacity'] as num?)?.toInt() ?? 1,
+        pinRequired: j['pinRequired'] == true,
+        isFourColorOverride: j['isFourColorOverride'] == true,
+        recognizedFmsc: j['recognizedFmsc'] == true,
+        rawLog: '',
+      );
 
   static Uint8List _hexToBytes(String hex) {
     final clean = hex.replaceAll(RegExp(r'[^0-9A-Fa-f]'), '');
@@ -363,22 +404,33 @@ NfcCaseRendered _renderNfcCaseWorker(_RenderReq req) {
     }
   }
 
-  // Pack wire bytes (2bpp, 4 pixels/byte, MSB first)
-  // columnMajor=true (A1 refresh_scan==0, e.g. CaseMuse 528x768): outer x=0..w-1, inner y=0..h-1
+  // Pack wire bytes:
+  // - 2-color B/W (colorCount <= 2): 1bpp, 8 pixels/byte, MSB first (0=Black, 1=White)
+  // - 3-color / 4-color: 2bpp, 4 pixels/byte, MSB first (00=B, 01=W, 10=Y, 11=R)
+  // columnMajor=true (A1 refresh_scan==0): outer x=0..w-1, inner y=0..h-1
   // columnMajor=false (A1 refresh_scan==1): outer y=0..h-1, inner x=0..w-1
-  final packedLen = (n + 3) ~/ 4;
+  final is1bpp = opts.colorCount <= 2;
+  final packedLen = is1bpp ? ((n + 7) ~/ 8) : ((n + 3) ~/ 4);
   final wire = Uint8List(packedLen);
   int pIdx = 0;
+
+  void emitPixel(int rawCode) {
+    if (is1bpp) {
+      final bit = (rawCode == 1) ? 1 : 0;
+      wire[pIdx >> 3] |= (bit << (7 - (pIdx & 7)));
+    } else {
+      final code = rawCode & 0x03;
+      wire[pIdx >> 2] |= (code << (6 - ((pIdx & 3) << 1)));
+    }
+    pIdx++;
+  }
+
   if (opts.columnMajor) {
     for (int x = 0; x < w; x++) {
       final sx = opts.flipHorizontal ? (w - 1 - x) : x;
       for (int y = 0; y < h; y++) {
         final sy = opts.flipVertical ? (h - 1 - y) : y;
-        final code = quant[sy * w + sx] & 0x03;
-        final bytePos = pIdx >> 2;
-        final shift = 6 - ((pIdx & 3) << 1);
-        wire[bytePos] |= (code << shift);
-        pIdx++;
+        emitPixel(quant[sy * w + sx]);
       }
     }
   } else {
@@ -386,11 +438,7 @@ NfcCaseRendered _renderNfcCaseWorker(_RenderReq req) {
       final sy = opts.flipVertical ? (h - 1 - y) : y;
       for (int x = 0; x < w; x++) {
         final sx = opts.flipHorizontal ? (w - 1 - x) : x;
-        final code = quant[sy * w + sx] & 0x03;
-        final bytePos = pIdx >> 2;
-        final shift = 6 - ((pIdx & 3) << 1);
-        wire[bytePos] |= (code << shift);
-        pIdx++;
+        emitPixel(quant[sy * w + sx]);
       }
     }
   }
@@ -418,6 +466,27 @@ class NfcCaseWriteResult {
 
 class NfcCaseService {
   static const MethodChannel _ch = MethodChannel('com.robotsoftwarelab.inkframe/nfc_case');
+  static const String _prefKey = 'inkpocket_nfc_screen_cfg_v1';
+
+  static Future<NfcCaseConfig?> loadSavedConfig() async {
+    try {
+      final sp = await SharedPreferences.getInstance();
+      final raw = sp.getString(_prefKey);
+      if (raw == null || raw.isEmpty) return null;
+      final map = jsonDecode(raw);
+      if (map is Map<String, dynamic>) {
+        return NfcCaseConfig.fromJson(map);
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  static Future<void> saveConfig(NfcCaseConfig cfg) async {
+    try {
+      final sp = await SharedPreferences.getInstance();
+      await sp.setString(_prefKey, jsonEncode(cfg.toJson()));
+    } catch (_) {}
+  }
 
   /// Encodes one block (<=2000 bytes) into a bit-exact valid LZO1x-1 stream
   /// (verified against liblzo2 `lzo1x_decompress_safe`).
