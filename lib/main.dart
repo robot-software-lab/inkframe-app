@@ -458,7 +458,6 @@ class DeviceControlTab extends StatefulWidget {
 class _DeviceControlTabState extends State<DeviceControlTab> {
   final TextEditingController _ssidCtrl = TextEditingController();
   final TextEditingController _passCtrl = TextEditingController();
-  final TextEditingController _otaHostCtrl = TextEditingController(text: 'inkframe.local');
   ReleaseCheckResult? _releases;
   bool _checkingReleases = false;
 
@@ -472,7 +471,6 @@ class _DeviceControlTabState extends State<DeviceControlTab> {
   void dispose() {
     _ssidCtrl.dispose();
     _passCtrl.dispose();
-    _otaHostCtrl.dispose();
     super.dispose();
   }
 
@@ -495,11 +493,42 @@ class _DeviceControlTabState extends State<DeviceControlTab> {
     }
   }
 
-  String _resolvedOtaHost(InkFrameStatus? st) {
-    final typed = _otaHostCtrl.text.trim();
-    if (typed.isNotEmpty && typed != 'inkframe.local') return typed;
-    if (st != null && st.ip.isNotEmpty) return st.ip;
-    return 'inkframe.local';
+  /// Automatically resolve the device Wi-Fi OTA host without requiring user IP input:
+  /// 1) Existing LAN IP / SoftAP / mDNS if already reachable;
+  /// 2) Otherwise enable SoftAP via BLE and pop the system hotspot join confirmation.
+  Future<String?> _prepareWifiOtaHost(InkFrameStatus? st) async {
+    final candidates = <String>[
+      if (st != null && st.ip.isNotEmpty) st.ip,
+      '192.168.4.1',
+      'inkframe.local',
+    ];
+    for (final h in candidates) {
+      if (await InkFrameAlbumHttp(h).isReachable()) {
+        return h;
+      }
+    }
+    final ble = widget.ble;
+    if (!ble.isConnected) {
+      _toast('请先连接相框蓝牙，再发起高速 Wi-Fi 升级');
+      return null;
+    }
+    try {
+      await ble.enterAPMode().timeout(const Duration(seconds: 4));
+    } catch (_) {}
+    if (!mounted) return null;
+    final res = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => const _ApAutoConnectDialog(
+        reason: '高速 Wi-Fi 升级固件需要临时连接设备热点',
+        allowBleFallback: false,
+      ),
+    );
+    if (res != 'wifi') {
+      ble.disableWiFi();
+      return null;
+    }
+    return '192.168.4.1';
   }
 
   Future<Uint8List?> _pickFirmwareBin() async {
@@ -859,11 +888,15 @@ class _DeviceControlTabState extends State<DeviceControlTab> {
                     child: FilledButton.icon(
                       onPressed: ble.isBusy
                           ? null
-                          : () => ble.downloadAndFlashRelease(
+                          : () async {
+                              final host = await _prepareWifiOtaHost(st);
+                              if (host == null || !mounted) return;
+                              await ble.downloadAndFlashRelease(
                                 fw,
                                 viaWifi: true,
-                                host: _resolvedOtaHost(st),
-                              ),
+                                host: host,
+                              );
+                            },
                       icon: const Icon(Icons.cloud_download, size: 18),
                       label: const Text('在线 Wi-Fi 升级'),
                     ),
@@ -882,16 +915,6 @@ class _DeviceControlTabState extends State<DeviceControlTab> {
               ),
             ],
             const Divider(height: 22),
-            TextField(
-              controller: _otaHostCtrl,
-              decoration: InputDecoration(
-                labelText: 'Wi-Fi 升级地址（默认用设备 IP 或 inkframe.local）',
-                hintText: st?.ip.isNotEmpty == true ? st!.ip : 'inkframe.local',
-                border: const OutlineInputBorder(),
-                isDense: true,
-              ),
-            ),
-            const SizedBox(height: 10),
             Row(
               children: [
                 Expanded(
@@ -901,7 +924,9 @@ class _DeviceControlTabState extends State<DeviceControlTab> {
                         : () async {
                             final bin = await _pickFirmwareBin();
                             if (bin == null) return;
-                            await ble.sendOtaViaWifi(bin, host: _resolvedOtaHost(st));
+                            final host = await _prepareWifiOtaHost(st);
+                            if (host == null || !mounted) return;
+                            await ble.sendOtaViaWifi(bin, host: host);
                           },
                     icon: const Icon(Icons.folder_open, size: 17),
                     label: const Text('本地 Wi-Fi'),
@@ -1106,7 +1131,9 @@ class _AlbumTabState extends State<AlbumTab> {
         _statusMsg = '正在准备 Wi-Fi 高速通道…';
       });
     }
-    await ble.enterAPMode();
+    try {
+      await ble.enterAPMode().timeout(const Duration(seconds: 4));
+    } catch (_) {}
     if (!mounted) return 'cancel';
     final res = await showDialog<String>(
       context: context,

@@ -800,15 +800,19 @@ class InkFrameBleClient extends ChangeNotifier {
       sendCtrl({'cmd': 'wifi_add', 'ssid': ssid, 'pass': pass});
 
   Future<void> enterAPMode() async {
-    await sendCtrl({'cmd': 'ap'});
-    await Future.delayed(const Duration(milliseconds: 800));
-    await refreshStatus();
+    try {
+      await sendCtrl({'cmd': 'ap'}).timeout(const Duration(seconds: 3));
+    } catch (e) {
+      _log('请求开启热点超时/断开（正常，设备正切换射频）：$e');
+    }
+    await Future.delayed(const Duration(milliseconds: 400));
   }
 
   Future<void> disableWiFi() async {
-    await sendCtrl({'cmd': 'wifi_off'});
-    await Future.delayed(const Duration(milliseconds: 300));
-    await refreshStatus();
+    try {
+      await sendCtrl({'cmd': 'wifi_off'}).timeout(const Duration(seconds: 2));
+      await Future.delayed(const Duration(milliseconds: 250));
+    } catch (_) {}
   }
 
   Future<void> clearScreen() => sendCtrl({'cmd': 'clear'});
