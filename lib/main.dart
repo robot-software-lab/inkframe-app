@@ -5,6 +5,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:url_launcher/url_launcher.dart';
+import 'screens/nfc_case_tab.dart';
 import 'services/hotspot_bridge.dart';
 import 'services/inkframe_ble.dart';
 import 'services/inkframe_album_http.dart';
@@ -73,6 +74,7 @@ class _HomeShellState extends State<HomeShell> {
             children: [
               PhotoTransferTab(ble: _ble),
               AlbumTab(ble: _ble),
+              const NfcCaseTab(),
               DeviceControlTab(ble: _ble),
             ],
           ),
@@ -89,6 +91,11 @@ class _HomeShellState extends State<HomeShell> {
                 icon: Icon(Icons.collections_bookmark_outlined),
                 selectedIcon: Icon(Icons.collections_bookmark),
                 label: '相册',
+              ),
+              NavigationDestination(
+                icon: Icon(Icons.nfc_outlined),
+                selectedIcon: Icon(Icons.nfc),
+                label: '手机壳',
               ),
               NavigationDestination(
                 icon: Icon(Icons.developer_board_outlined),

@@ -27,6 +27,9 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.wifi.WifiNetworkSpecifier
+import android.nfc.NfcAdapter
+import android.nfc.Tag
+import android.nfc.tech.IsoDep
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -34,11 +37,15 @@ import android.provider.Settings
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : FlutterActivity() {{
     private val channelName = "com.robotsoftwarelab.inkframe/hotspot"
+    private val nfcChannelName = "com.robotsoftwarelab.inkframe/nfc_case"
     private var hotspotCallback: ConnectivityManager.NetworkCallback? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var pendingNfcResult: MethodChannel.Result? = null
+    private val nfcReplied = AtomicBoolean(false)
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {{
         super.configureFlutterEngine(flutterEngine)
@@ -67,6 +74,194 @@ class MainActivity : FlutterActivity() {{
                     else -> result.notImplemented()
                 }}
             }}
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, nfcChannelName)
+            .setMethodCallHandler {{ call, result ->
+                when (call.method) {{
+                    "probeCase" -> startNfcSession("probe", null, 0, true, result)
+                    "writeCase" -> {{
+                        val bytes = call.argument<ByteArray>("bytes")
+                        val section = call.argument<Int>("section") ?: 0
+                        val refreshAlt = call.argument<Boolean>("refreshAlt") ?: true
+                        if (bytes == null || bytes.isEmpty()) {{
+                            result.success(mapOf("ok" to false, "message" to "图片数据为空", "log" to ""))
+                        }} else {{
+                            startNfcSession("write", bytes, section, refreshAlt, result)
+                        }}
+                    }}
+                    "refreshOnly" -> {{
+                        val refreshAlt = call.argument<Boolean>("refreshAlt") ?: true
+                        startNfcSession("refresh", null, 0, refreshAlt, result)
+                    }}
+                    "cancelNfc" -> {{
+                        stopNfcReader()
+                        result.success(null)
+                    }}
+                    else -> result.notImplemented()
+                }}
+            }}
+    }}
+
+    private fun bytesToHex(b: ByteArray?): String {{
+        if (b == null || b.isEmpty()) return ""
+        return b.joinToString("") {{ "%02X".format(it) }}
+    }}
+
+    private fun hexToBytes(hex: String): ByteArray {{
+        val out = ByteArray(hex.length / 2)
+        for (i in out.indices) {{
+            out[i] = hex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }}
+        return out
+    }}
+
+    private fun stopNfcReader() {{
+        try {{
+            NfcAdapter.getDefaultAdapter(this)?.disableReaderMode(this)
+        }} catch (_: Exception) {{
+        }}
+    }}
+
+    private fun finishNfc(payload: Map<String, Any>) {{
+        stopNfcReader()
+        if (nfcReplied.compareAndSet(false, true)) {{
+            val res = pendingNfcResult
+            pendingNfcResult = null
+            mainHandler.post {{ res?.success(payload) }}
+        }}
+    }}
+
+    private fun startNfcSession(
+        mode: String,
+        imageBytes: ByteArray?,
+        section: Int,
+        refreshAlt: Boolean,
+        result: MethodChannel.Result
+    ) {{
+        val adapter = NfcAdapter.getDefaultAdapter(this)
+        if (adapter == null) {{
+            result.success(mapOf("ok" to false, "message" to "当前设备不支持 NFC", "log" to ""))
+            return
+        }}
+        if (!adapter.isEnabled) {{
+            result.success(mapOf("ok" to false, "message" to "请先在系统设置中开启 NFC", "log" to ""))
+            return
+        }}
+        stopNfcReader()
+        pendingNfcResult = result
+        nfcReplied.set(false)
+
+        val flags = NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK
+        adapter.enableReaderMode(this, {{ tag: Tag ->
+            handleNfcTag(tag, mode, imageBytes, section, refreshAlt)
+        }}, flags, null)
+    }}
+
+    private fun handleNfcTag(
+        tag: Tag,
+        mode: String,
+        imageBytes: ByteArray?,
+        section: Int,
+        refreshAlt: Boolean
+    ) {{
+        val sb = StringBuilder()
+        val iso = IsoDep.get(tag)
+        if (iso == null) {{
+            finishNfc(mapOf("ok" to false, "message" to "未检测到 ISO 7816 (IsoDep) 墨水屏标签", "log" to ""))
+            return
+        }}
+        try {{
+            iso.connect()
+            iso.timeout = 20000
+            val uid = bytesToHex(tag.id)
+            val hist = bytesToHex(iso.historicalBytes)
+            sb.appendLine("UID=$uid HIST=$hist")
+
+            fun tx(apdu: ByteArray, label: String): ByteArray {{
+                val r = iso.transceive(apdu)
+                sb.appendLine("$label -> ${{bytesToHex(r)}}")
+                return r
+            }}
+
+            // Try standard NDEF Type 4 AID select (non-fatal if chip responds directly)
+            try {{
+                tx(hexToBytes("00A4040007D2760000850101"), "SEL_NDEF")
+            }} catch (e: Exception) {{
+                sb.appendLine("SEL_NDEF err: ${{e.message}}")
+            }}
+
+            if (mode == "probe") {{
+                val rD1 = try {{ tx(hexToBytes("00D1000000"), "00D1") }} catch (e: Exception) {{ sb.appendLine("00D1 err: ${{e.message}}"); ByteArray(0) }}
+                val rD8 = try {{ tx(hexToBytes("F0D8000005000000000E"), "F0D8") }} catch (e: Exception) {{ sb.appendLine("F0D8 err: ${{e.message}}"); ByteArray(0) }}
+                val rEB = try {{ tx(hexToBytes("00EB000002"), "00EB") }} catch (e: Exception) {{ sb.appendLine("00EB err: ${{e.message}}"); ByteArray(0) }}
+                try {{ tx(hexToBytes("00D5000000"), "00D5") }} catch (e: Exception) {{ sb.appendLine("00D5 err: ${{e.message}}") }}
+                finishNfc(mapOf(
+                    "ok" to true,
+                    "uid" to uid,
+                    "historicalBytes" to hist,
+                    "initialAid" to "D2760000850101",
+                    "respD1" to bytesToHex(rD1),
+                    "respD8" to bytesToHex(rD8),
+                    "respEB" to bytesToHex(rEB),
+                    "log" to sb.toString()
+                ))
+            }} else if (mode == "write" && imageBytes != null) {{
+                val chunkSize = 250
+                var offset = 0
+                var seq = 0
+                while (offset < imageBytes.size) {{
+                    val end = minOf(offset + chunkSize, imageBytes.size)
+                    val len = end - offset
+                    val apdu = ByteArray(5 + len)
+                    apdu[0] = 0xF0.toByte()
+                    apdu[1] = 0xD2.toByte()
+                    apdu[2] = (section and 0x7F).toByte()
+                    apdu[3] = (seq and 0xFF).toByte()
+                    apdu[4] = len.toByte()
+                    System.arraycopy(imageBytes, offset, apdu, 5, len)
+                    val resp = iso.transceive(apdu)
+                    if (resp.size < 2 || resp[resp.size - 2] != 0x90.toByte() || resp[resp.size - 1] != 0x00.toByte()) {{
+                        sb.appendLine("F0D2 seq=$seq FAILED -> ${{bytesToHex(resp)}}")
+                        finishNfc(mapOf("ok" to false, "message" to "写入第 $seq 包失败 (${{bytesToHex(resp)}})", "log" to sb.toString()))
+                        return
+                    }}
+                    offset = end
+                    seq++
+                }}
+                sb.appendLine("F0D2 OK ($seq chunks, ${{imageBytes.size}} bytes)")
+                val refCmd = if (refreshAlt) "F0D4850000" else "F0D4050000"
+                val refResp = tx(hexToBytes(refCmd), "REFRESH")
+                // Poll F0DE until idle or timeout
+                val deadline = System.currentTimeMillis() + 20000
+                while (System.currentTimeMillis() < deadline) {{
+                    try {{
+                        Thread.sleep(500)
+                        val poll = iso.transceive(hexToBytes("F0DE000001"))
+                        if (poll.size >= 3 && poll[0].toInt() == 0) {{
+                            sb.appendLine("POLL DONE -> ${{bytesToHex(poll)}}")
+                            break
+                        }}
+                    }} catch (_: Exception) {{
+                        break
+                    }}
+                }}
+                val okRef = refResp.size >= 2 && refResp[refResp.size - 2] == 0x90.toByte()
+                finishNfc(mapOf(
+                    "ok" to okRef,
+                    "message" to if (okRef) "写入并刷新成功！" else "刷新指令返回 ${{bytesToHex(refResp)}}",
+                    "log" to sb.toString()
+                ))
+            }} else {{
+                val refCmd = if (refreshAlt) "F0D4850000" else "F0D4050000"
+                val refResp = tx(hexToBytes(refCmd), "REFRESH")
+                finishNfc(mapOf("ok" to true, "message" to "刷新指令已发送 (${{bytesToHex(refResp)}})", "log" to sb.toString()))
+            }}
+        }} catch (e: Exception) {{
+            sb.appendLine("ERR: ${{e.message}}")
+            finishNfc(mapOf("ok" to false, "message" to "NFC 通信中断：${{e.message ?: "请贴紧手机壳重试"}}", "log" to sb.toString()))
+        }} finally {{
+            try {{ iso.close() }} catch (_: Exception) {{}}
+        }}
     }}
 
     private fun joinHotspot(ssid: String, password: String?, result: MethodChannel.Result) {{
@@ -144,6 +339,7 @@ class MainActivity : FlutterActivity() {{
     }}
 
     override fun onDestroy() {{
+        stopNfcReader()
         leaveHotspotInternal()
         super.onDestroy()
     }}
@@ -154,20 +350,253 @@ class MainActivity : FlutterActivity() {{
 IOS_APP_DELEGATE_SWIFT = """import Flutter
 import UIKit
 import NetworkExtension
+import CoreNFC
+
+private extension Data {
+  var hexString: String {
+    map { String(format: "%02X", $0) }.joined()
+  }
+
+  init?(hexString: String) {
+    let clean = hexString.filter { $0.isHexDigit }
+    guard clean.count % 2 == 0 else { return nil }
+    var out = Data(capacity: clean.count / 2)
+    var idx = clean.startIndex
+    while idx < clean.endIndex {
+      let next = clean.index(idx, offsetBy: 2)
+      guard let byte = UInt8(clean[idx..<next], radix: 16) else { return nil }
+      out.append(byte)
+      idx = next
+    }
+    self = out
+  }
+}
+
+final class NfcCaseManager: NSObject, NFCTagReaderSessionDelegate {
+  private var session: NFCTagReaderSession?
+  private var pendingResult: FlutterResult?
+  private var mode: String = "probe"
+  private var imageBytes: Data = Data()
+  private var section: Int = 0
+  private var refreshAlt: Bool = true
+  private var finished = false
+
+  func start(
+    mode: String,
+    bytes: Data?,
+    section: Int,
+    refreshAlt: Bool,
+    result: @escaping FlutterResult
+  ) {
+    guard NFCTagReaderSession.readingAvailable else {
+      result(["ok": false, "message": "当前设备不支持 NFC 读取", "log": ""])
+      return
+    }
+    session?.invalidate()
+    self.mode = mode
+    self.imageBytes = bytes ?? Data()
+    self.section = section
+    self.refreshAlt = refreshAlt
+    self.pendingResult = result
+    self.finished = false
+
+    let s = NFCTagReaderSession(pollingOption: [.iso14443], delegate: self, queue: nil)
+    s?.alertMessage = mode == "probe"
+      ? "请将 iPhone 顶部贴近 NFC 墨水屏手机壳"
+      : "请将 iPhone 顶部紧贴 NFC 墨水屏手机壳，写入期间勿移开"
+    self.session = s
+    s?.begin()
+  }
+
+  func cancel() {
+    session?.invalidate()
+    session = nil
+  }
+
+  private func complete(_ payload: [String: Any]) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self, !self.finished else { return }
+      self.finished = true
+      let cb = self.pendingResult
+      self.pendingResult = nil
+      self.session = nil
+      cb?(payload)
+    }
+  }
+
+  private func transceive(_ tag: NFCISO7816Tag, _ raw: Data) throws -> (Data, UInt8, UInt8) {
+    guard let apdu = NFCISO7816APDU(data: raw) else {
+      throw NSError(domain: "NfcCase", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid APDU"])
+    }
+    let sem = DispatchSemaphore(value: 0)
+    var respData = Data()
+    var outSw1: UInt8 = 0
+    var outSw2: UInt8 = 0
+    var outErr: Error?
+    tag.sendCommand(apdu: apdu) { data, sw1, sw2, err in
+      respData = data
+      outSw1 = sw1
+      outSw2 = sw2
+      outErr = err
+      sem.signal()
+    }
+    sem.wait()
+    if let err = outErr { throw err }
+    return (respData, outSw1, outSw2)
+  }
+
+  func tagReaderSessionDidBecomeActive(_ session: NFCTagReaderSession) {}
+
+  func tagReaderSession(_ session: NFCTagReaderSession, didInvalidateWithError error: Error) {
+    let nsErr = error as NSError
+    if nsErr.code == NFCReaderError.readerSessionInvalidationErrorUserCanceled.rawValue {
+      complete(["ok": false, "message": "已取消 NFC 扫描", "log": ""])
+    } else {
+      complete(["ok": false, "message": error.localizedDescription, "log": ""])
+    }
+  }
+
+  func tagReaderSession(_ session: NFCTagReaderSession, didDetect tags: [NFCTag]) {
+    guard let first = tags.first else { return }
+    guard case let .iso7816(tag) = first else {
+      session.invalidate(errorMessage: "未检测到 ISO 7816 墨水屏标签")
+      complete(["ok": false, "message": "标签不是 ISO 7816 类型", "log": ""])
+      return
+    }
+
+    session.connect(to: first) { [weak self] err in
+      guard let self = self else { return }
+      if let err = err {
+        session.invalidate(errorMessage: "连接失败，请贴紧重试")
+        self.complete(["ok": false, "message": err.localizedDescription, "log": ""])
+        return
+      }
+
+      DispatchQueue.global(qos: .userInitiated).async {
+        var logs: [String] = []
+        let uid = tag.identifier.hexString
+        let hist = tag.historicalBytes?.hexString ?? ""
+        let aid = tag.initialSelectedAID
+        logs.append("UID=\\(uid) HIST=\\(hist) AID=\\(aid)")
+
+        func txHex(_ hex: String, _ label: String) -> String {
+          guard let raw = Data(hexString: hex) else { return "" }
+          do {
+            let (d, sw1, sw2) = try self.transceive(tag, raw)
+            var full = d
+            full.append(sw1)
+            full.append(sw2)
+            let hs = full.hexString
+            logs.append("\\(label) -> \\(hs)")
+            return hs
+          } catch {
+            logs.append("\\(label) err: \\(error.localizedDescription)")
+            return ""
+          }
+        }
+
+        if self.mode == "probe" {
+          let rD1 = txHex("00D1000000", "00D1")
+          let rD8 = txHex("F0D8000005000000000E", "F0D8")
+          let rEB = txHex("00EB000002", "00EB")
+          _ = txHex("00D5000000", "00D5")
+          session.alertMessage = "识别完成！"
+          session.invalidate()
+          self.complete([
+            "ok": true,
+            "uid": uid,
+            "historicalBytes": hist,
+            "initialAid": aid,
+            "respD1": rD1,
+            "respD8": rD8,
+            "respEB": rEB,
+            "log": logs.joined(separator: "\\n")
+          ])
+        } else if self.mode == "write" {
+          let total = self.imageBytes.count
+          let chunkSize = 250
+          var offset = 0
+          var seq = 0
+          do {
+            while offset < total {
+              let end = min(offset + chunkSize, total)
+              let chunk = self.imageBytes.subdata(in: offset..<end)
+              var apdu = Data([0xF0, 0xD2, UInt8(self.section & 0x7F), UInt8(seq & 0xFF), UInt8(chunk.count)])
+              apdu.append(chunk)
+              let (_, sw1, sw2) = try self.transceive(tag, apdu)
+              if sw1 != 0x90 || sw2 != 0x00 {
+                let swHex = String(format: "%02X%02X", sw1, sw2)
+                logs.append("F0D2 seq=\\(seq) FAILED SW=\\(swHex)")
+                session.invalidate(errorMessage: "写入第 \\(seq) 包失败 (\\(swHex))")
+                self.complete(["ok": false, "message": "写入第 \\(seq) 包失败 (\\(swHex))", "log": logs.joined(separator: "\\n")])
+                return
+              }
+              offset = end
+              seq += 1
+              if seq % 8 == 0 || offset == total {
+                let pct = Int(Double(offset) * 100.0 / Double(max(1, total)))
+                session.alertMessage = "正在写入手机壳 \\(pct)%… 请勿移开"
+              }
+            }
+            logs.append("F0D2 OK (\\(seq) chunks, \\(total) bytes)")
+            session.alertMessage = "传输完成，正在刷新墨水屏（约 12 秒）… 请保持贴合"
+            let refHex = self.refreshAlt ? "F0D4850000" : "F0D4050000"
+            let refResp = txHex(refHex, "REFRESH")
+
+            let pollRaw = Data(hexString: "F0DE000001")!
+            let deadline = Date().addingTimeInterval(20.0)
+            while Date() < deadline {
+              Thread.sleep(forTimeInterval: 0.5)
+              if let (pd, _, _) = try? self.transceive(tag, pollRaw), let firstByte = pd.first, firstByte == 0 {
+                logs.append("POLL DONE -> \\(pd.hexString)")
+                break
+              }
+            }
+            let okRef = refResp.hasSuffix("9000")
+            if okRef {
+              session.alertMessage = "写入并刷新成功！"
+              session.invalidate()
+            } else {
+              session.invalidate(errorMessage: "刷新指令返回 \\(refResp)")
+            }
+            self.complete([
+              "ok": okRef,
+              "message": okRef ? "写入并刷新成功！" : "刷新指令返回 \\(refResp)",
+              "log": logs.joined(separator: "\\n")
+            ])
+          } catch {
+            logs.append("ERR: \\(error.localizedDescription)")
+            session.invalidate(errorMessage: "NFC 中断，请贴紧重试")
+            self.complete(["ok": false, "message": "NFC 通信中断：\\(error.localizedDescription)", "log": logs.joined(separator: "\\n")])
+          }
+        } else {
+          let refHex = self.refreshAlt ? "F0D4850000" : "F0D4050000"
+          let refResp = txHex(refHex, "REFRESH")
+          session.alertMessage = "刷新指令已发送"
+          session.invalidate()
+          self.complete(["ok": true, "message": "刷新指令已发送 (\\(refResp))", "log": logs.joined(separator: "\\n")])
+        }
+      }
+    }
+  }
+}
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private let hotspotChannelName = "com.robotsoftwarelab.inkframe/hotspot"
-  private var hotspotRegistered = false
+  private let nfcChannelName = "com.robotsoftwarelab.inkframe/nfc_case"
+  private var channelsRegistered = false
+  private let nfcManager = NfcCaseManager()
 
-  private func registerHotspotChannel(messenger: FlutterBinaryMessenger) {
-    guard !hotspotRegistered else { return }
-    hotspotRegistered = true
-    let channel = FlutterMethodChannel(
+  private func registerChannels(messenger: FlutterBinaryMessenger) {
+    guard !channelsRegistered else { return }
+    channelsRegistered = true
+
+    let hotspotChannel = FlutterMethodChannel(
       name: hotspotChannelName,
       binaryMessenger: messenger
     )
-    channel.setMethodCallHandler { [weak self] call, result in
+    hotspotChannel.setMethodCallHandler { [weak self] call, result in
       switch call.method {
       case "joinHotspot":
         let args = call.arguments as? [String: Any]
@@ -192,6 +621,37 @@ import NetworkExtension
         result(FlutterMethodNotImplemented)
       }
     }
+
+    let nfcChannel = FlutterMethodChannel(
+      name: nfcChannelName,
+      binaryMessenger: messenger
+    )
+    nfcChannel.setMethodCallHandler { [weak self] call, result in
+      guard let self = self else { return }
+      switch call.method {
+      case "probeCase":
+        self.nfcManager.start(mode: "probe", bytes: nil, section: 0, refreshAlt: true, result: result)
+      case "writeCase":
+        let args = call.arguments as? [String: Any]
+        let typed = args?["bytes"] as? FlutterStandardTypedData
+        let section = args?["section"] as? Int ?? 0
+        let refreshAlt = args?["refreshAlt"] as? Bool ?? true
+        guard let data = typed?.data, !data.isEmpty else {
+          result(["ok": false, "message": "图片数据为空", "log": ""])
+          return
+        }
+        self.nfcManager.start(mode: "write", bytes: data, section: section, refreshAlt: refreshAlt, result: result)
+      case "refreshOnly":
+        let args = call.arguments as? [String: Any]
+        let refreshAlt = args?["refreshAlt"] as? Bool ?? true
+        self.nfcManager.start(mode: "refresh", bytes: nil, section: 0, refreshAlt: refreshAlt, result: result)
+      case "cancelNfc":
+        self.nfcManager.cancel()
+        result(nil)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
   }
 
   override func application(
@@ -203,7 +663,7 @@ import NetworkExtension
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
-    registerHotspotChannel(messenger: engineBridge.applicationRegistrar.messenger())
+    registerChannels(messenger: engineBridge.applicationRegistrar.messenger())
   }
 
   private func joinHotspot(ssid: String, password: String?, result: @escaping FlutterResult) {
@@ -255,6 +715,11 @@ IOS_HOTSPOT_ENTITLEMENTS = """<?xml version="1.0" encoding="UTF-8"?>
 <dict>
 \t<key>com.apple.developer.networking.HotspotConfiguration</key>
 \t<true/>
+\t<key>com.apple.developer.nfc.readersession.formats</key>
+\t<array>
+\t\t<string>NDEF</string>
+\t\t<string>TAG</string>
+\t</array>
 </dict>
 </plist>
 """
@@ -289,7 +754,9 @@ def patch_android():
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.NFC" />
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
+    <uses-feature android:name="android.hardware.nfc" android:required="false" />
 """
         if "android.permission.BLUETOOTH_SCAN" not in txt:
             txt = txt.replace("<application", perms + "\n    <application", 1)
@@ -357,6 +824,15 @@ def patch_ios():
 \t<string>用于在传输照片时获取当前连接的设备热点信息</string>
 \t<key>NSLocalNetworkUsageDescription</key>
 \t<string>用于通过局域网或设备热点高速传输图片与固件</string>
+\t<key>NFCReaderUsageDescription</key>
+\t<string>用于通过 NFC 读取并写入你的墨水屏手机壳画面</string>
+\t<key>com.apple.developer.nfc.readersession.iso7816.select-identifiers</key>
+\t<array>
+\t\t<string>D2760000850101</string>
+\t\t<string>D2760000850100</string>
+\t\t<string>A000000003000000</string>
+\t\t<string>F0010203040506</string>
+\t</array>
 \t<key>ITSAppUsesNonExemptEncryption</key>
 \t<false/>
 \t<key>NSAppTransportSecurity</key>
