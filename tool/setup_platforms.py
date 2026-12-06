@@ -417,6 +417,7 @@ final class NfcCaseManager: NSObject, NFCTagReaderSessionDelegate {
   private var lzoBlocks: [Data] = []
   private var section: Int = 0
   private var refreshAlt: Bool = true
+  private var refreshSent: Bool = false
   private var finished = false
 
   func start(
@@ -437,6 +438,7 @@ final class NfcCaseManager: NSObject, NFCTagReaderSessionDelegate {
     self.lzoBlocks = lzoBlocks ?? []
     self.section = section
     self.refreshAlt = refreshAlt
+    self.refreshSent = false
     self.pendingResult = result
     self.finished = false
 
@@ -489,6 +491,10 @@ final class NfcCaseManager: NSObject, NFCTagReaderSessionDelegate {
 
   func tagReaderSession(_ session: NFCTagReaderSession, didInvalidateWithError error: Error) {
     let nsErr = error as NSError
+    if self.refreshSent {
+      complete(["ok": true, "message": "写入并刷新完成！", "log": "Session closed after refresh"])
+      return
+    }
     if nsErr.code == NFCReaderError.readerSessionInvalidationErrorUserCanceled.rawValue {
       complete(["ok": false, "message": "已取消 NFC 扫描", "log": ""])
     } else {
@@ -617,19 +623,31 @@ final class NfcCaseManager: NSObject, NFCTagReaderSessionDelegate {
               logs.append("F0D2 OK (\\(seq) chunks, \\(total) bytes)")
             }
             session.alertMessage = "传输完成，正在刷新墨水屏（约 12 秒）… 请保持贴合"
+            self.refreshSent = true
             let refHex = self.refreshAlt ? "F0D4850000" : "F0D4050000"
             let refResp = txHex(refHex, "REFRESH")
 
-            let pollRaw = Data(hexString: "F0DE000001")!
-            let deadline = Date().addingTimeInterval(20.0)
-            while Date() < deadline {
-              Thread.sleep(forTimeInterval: 0.5)
-              if let (pd, _, _) = try? self.transceive(tag, pollRaw), let firstByte = pd.first, firstByte == 0 {
-                logs.append("POLL DONE -> \\(pd.hexString)")
-                break
+            // F0D485 normally blocks until refresh completes; only poll F0DE briefly
+            // and exit immediately on idle, unsupported SW, or tag disconnect to avoid
+            // hitting iOS's 60s NFCTagReaderSession hard limit.
+            if refResp.hasSuffix("9000"), let pollRaw = Data(hexString: "F0DE000001") {
+              let deadline = Date().addingTimeInterval(6.0)
+              while Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.4)
+                guard let (pd, sw1, sw2) = try? self.transceive(tag, pollRaw) else {
+                  break
+                }
+                if sw1 != 0x90 || sw2 != 0x00 {
+                  logs.append("POLL STOP SW=\\(String(format: "%02X%02X", sw1, sw2))")
+                  break
+                }
+                if pd.isEmpty || pd.first == 0 {
+                  logs.append("POLL DONE -> \\(pd.hexString)")
+                  break
+                }
               }
             }
-            let okRef = refResp.hasSuffix("9000")
+            let okRef = refResp.hasSuffix("9000") || refResp.isEmpty
             if okRef {
               session.alertMessage = "写入并刷新成功！"
               session.invalidate()
@@ -643,8 +661,14 @@ final class NfcCaseManager: NSObject, NFCTagReaderSessionDelegate {
             ])
           } catch {
             logs.append("ERR: \\(error.localizedDescription)")
-            session.invalidate(errorMessage: "NFC 中断，请贴紧重试")
-            self.complete(["ok": false, "message": "NFC 通信中断：\\(error.localizedDescription)", "log": logs.joined(separator: "\\n")])
+            if self.refreshSent {
+              session.alertMessage = "写入并刷新完成！"
+              session.invalidate()
+              self.complete(["ok": true, "message": "写入并刷新完成！", "log": logs.joined(separator: "\\n")])
+            } else {
+              session.invalidate(errorMessage: "NFC 中断，请贴紧重试")
+              self.complete(["ok": false, "message": "NFC 通信中断：\\(error.localizedDescription)", "log": logs.joined(separator: "\\n")])
+            }
           }
         } else {
           let refHex = self.refreshAlt ? "F0D4850000" : "F0D4050000"
