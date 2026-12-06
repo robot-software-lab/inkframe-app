@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'hotspot_bridge.dart';
 
 class AlbumItem {
   AlbumItem({
@@ -68,43 +69,67 @@ class InkFrameAlbumHttp {
 
   Uri _uri(String path, [Map<String, String>? q]) => Uri.http(host, path, q);
 
-  Future<bool> isReachable() async {
-    if (host.trim().isEmpty) return false;
-    final c = HttpClient()..connectionTimeout = const Duration(milliseconds: 1200);
+  String lastProbeError = '';
+
+  Future<WifiHttpResponse> _http(
+    String method,
+    Uri uri, {
+    Map<String, String>? headers,
+    Uint8List? body,
+    int timeoutMs = 8000,
+  }) async {
+    if (Platform.isIOS) {
+      return HotspotBridge.wifiHttp(
+        method: method,
+        uri: uri,
+        headers: headers,
+        body: body,
+        timeoutMs: timeoutMs,
+      );
+    }
+    final c = HttpClient()..connectionTimeout = Duration(milliseconds: timeoutMs);
     try {
-      final req = await c.getUrl(_uri('/api/status'));
-      final resp = await req.close().timeout(const Duration(milliseconds: 1500));
-      await resp.drain<void>();
-      return resp.statusCode == 200;
-    } catch (_) {
-      return false;
+      final req = method == 'POST' ? await c.postUrl(uri) : await c.getUrl(uri);
+      headers?.forEach((k, v) => req.headers.set(k, v));
+      if (body != null && body.isNotEmpty) {
+        req.contentLength = body.length;
+        req.add(body);
+      }
+      final resp = await req.close().timeout(Duration(milliseconds: timeoutMs));
+      final respBody = await resp.transform(utf8.decoder).join();
+      return WifiHttpResponse(
+        ok: resp.statusCode >= 200 && resp.statusCode < 300,
+        status: resp.statusCode,
+        body: respBody,
+      );
+    } catch (e) {
+      return WifiHttpResponse(ok: false, status: 0, body: '', error: '$e');
     } finally {
       c.close();
     }
+  }
+
+  Future<bool> isReachable() async {
+    if (host.trim().isEmpty) return false;
+    final res = await _http('GET', _uri('/api/status'), timeoutMs: 2000);
+    lastProbeError = res.ok ? '' : (res.error.isNotEmpty ? res.error : 'HTTP ${res.status}');
+    return res.ok && res.status == 200;
   }
 
   Future<Map<String, dynamic>> _getJson(String path) async {
-    final c = HttpClient()..connectionTimeout = const Duration(seconds: 4);
-    try {
-      final req = await c.getUrl(_uri(path));
-      final resp = await req.close();
-      final body = await resp.transform(utf8.decoder).join();
-      return jsonDecode(body) as Map<String, dynamic>;
-    } finally {
-      c.close();
+    final res = await _http('GET', _uri(path), timeoutMs: 6000);
+    if (!res.ok) {
+      throw Exception(res.error.isNotEmpty ? res.error : 'HTTP ${res.status}: ${res.body}');
     }
+    return jsonDecode(res.body) as Map<String, dynamic>;
   }
 
   Future<Map<String, dynamic>> _postEmpty(String path, [Map<String, String>? q]) async {
-    final c = HttpClient()..connectionTimeout = const Duration(seconds: 6);
-    try {
-      final req = await c.postUrl(_uri(path, q));
-      final resp = await req.close();
-      final body = await resp.transform(utf8.decoder).join();
-      return jsonDecode(body) as Map<String, dynamic>;
-    } finally {
-      c.close();
+    final res = await _http('POST', _uri(path, q), timeoutMs: 8000);
+    if (!res.ok) {
+      throw Exception(res.error.isNotEmpty ? res.error : 'HTTP ${res.status}: ${res.body}');
     }
+    return jsonDecode(res.body) as Map<String, dynamic>;
   }
 
   static int _fnv1a32(Uint8List data) {
@@ -157,25 +182,23 @@ class InkFrameAlbumHttp {
     int speed,
     String epoch,
   ) async {
-    final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
-    try {
-      final req = await c.postUrl(_uri('/api/frame'));
-      req.contentLength = frame.length;
-      req.headers.set('Content-Type', 'application/octet-stream');
-      req.headers.set('X-Eink-Format', 'otp6-v1');
-      req.headers.set('X-Eink-Pass', '$wirePass');
-      req.headers.set('X-Eink-Quality', 'best');
-      req.headers.set('X-Eink-Checksum', _fnv1a32(frame).toRadixString(16).padLeft(8, '0'));
-      req.headers.set('X-Eink-Rotation-Epoch', epoch);
-      req.headers.set('X-Eink-Speed', '$speed');
-      req.add(frame);
-      final resp = await req.close();
-      final body = await resp.transform(utf8.decoder).join();
-      if (resp.statusCode >= 300) {
-        throw Exception('HTTP ${resp.statusCode}: $body');
-      }
-    } finally {
-      c.close();
+    final res = await _http(
+      'POST',
+      _uri('/api/frame'),
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Eink-Format': 'otp6-v1',
+        'X-Eink-Pass': '$wirePass',
+        'X-Eink-Quality': 'best',
+        'X-Eink-Checksum': _fnv1a32(frame).toRadixString(16).padLeft(8, '0'),
+        'X-Eink-Rotation-Epoch': epoch,
+        'X-Eink-Speed': '$speed',
+      },
+      body: frame,
+      timeoutMs: 15000,
+    );
+    if (!res.ok) {
+      throw Exception(res.error.isNotEmpty ? res.error : 'HTTP ${res.status}: ${res.body}');
     }
     for (var w = 0; w < 180; w++) {
       await Future<void>.delayed(const Duration(milliseconds: 300));
@@ -255,23 +278,19 @@ class InkFrameAlbumHttp {
       onProgress?.call('Wi-Fi 极速传输 (${i + 1}/${passes.length})…');
       final passData = passes[i];
       final wirePass = _wirePass(i, passes.length);
-      final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
-      try {
-        final req = await c.postUrl(_uri('/api/album/save_pass', {'pass': '$wirePass'}));
-        req.contentLength = passData.length;
-        req.headers.set('Content-Type', 'application/octet-stream');
-        req.add(passData);
-        final resp = await req.close();
-        final body = await resp.transform(utf8.decoder).join();
-        if (resp.statusCode >= 300) {
-          throw Exception('HTTP ${resp.statusCode}: $body');
-        }
-        final j = jsonDecode(body) as Map<String, dynamic>;
-        if (j['ok'] != true) {
-          throw Exception('写入 Pass $wirePass 失败');
-        }
-      } finally {
-        c.close();
+      final res = await _http(
+        'POST',
+        _uri('/api/album/save_pass', {'pass': '$wirePass'}),
+        headers: {'Content-Type': 'application/octet-stream'},
+        body: passData,
+        timeoutMs: 15000,
+      );
+      if (!res.ok) {
+        throw Exception(res.error.isNotEmpty ? res.error : 'HTTP ${res.status}: ${res.body}');
+      }
+      final j = jsonDecode(res.body) as Map<String, dynamic>;
+      if (j['ok'] != true) {
+        throw Exception('写入 Pass $wirePass 失败');
       }
     }
     final fin = await _postEmpty('/api/album/save_commit');

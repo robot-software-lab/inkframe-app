@@ -1675,12 +1675,23 @@ class _ApAutoConnectDialogState extends State<_ApAutoConnectDialog> {
 
   Future<void> _poll() async {
     final http = InkFrameAlbumHttp('192.168.4.1');
+    int tries = 0;
     while (!_disposed && mounted) {
       if (await http.isReachable()) {
         if (mounted && !_disposed) Navigator.pop(context, 'wifi');
         return;
       }
-      await Future<void>.delayed(const Duration(seconds: 1));
+      tries++;
+      if (tries >= 5 && mounted && !_disposed && !_nativePending) {
+        final err = http.lastProbeError;
+        setState(() {
+          _needsManual = true;
+          _hint = err.isNotEmpty
+              ? '握手未通（$err）。请确认 iOS「设置 → 墨兜 → 本地网络」已开启'
+              : '握手超时，请确认已连上 $_apSsid 且开启了本地网络权限';
+        });
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 900));
     }
   }
 

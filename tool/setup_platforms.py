@@ -688,6 +688,16 @@ final class NfcCaseManager: NSObject, NFCTagReaderSessionDelegate {
   private let nfcChannelName = "com.robotsoftwarelab.inkframe/nfc_case"
   private var channelsRegistered = false
   private let nfcManager = NfcCaseManager()
+  private lazy var wifiOnlySession: URLSession = {
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.allowsCellularAccess = false
+    cfg.allowsConstrainedNetworkAccess = true
+    cfg.allowsExpensiveNetworkAccess = true
+    cfg.waitsForConnectivity = false
+    cfg.timeoutIntervalForRequest = 15
+    cfg.timeoutIntervalForResource = 60
+    return URLSession(configuration: cfg)
+  }()
 
   private func registerChannels(messenger: FlutterBinaryMessenger) {
     guard !channelsRegistered else { return }
@@ -718,6 +728,9 @@ final class NfcCaseManager: NSObject, NFCTagReaderSessionDelegate {
           }
         }
         result(nil)
+      case "wifiHttp":
+        let args = call.arguments as? [String: Any]
+        self?.performWifiHttp(args: args, result: result)
       default:
         result(FlutterMethodNotImplemented)
       }
@@ -809,6 +822,49 @@ final class NfcCaseManager: NSObject, NFCTagReaderSessionDelegate {
         }
       }
     }
+  }
+
+  private func performWifiHttp(args: [String: Any]?, result: @escaping FlutterResult) {
+    guard let urlStr = args?["url"] as? String, let url = URL(string: urlStr) else {
+      result(["ok": false, "status": 0, "error": "invalid url", "body": ""])
+      return
+    }
+    var req = URLRequest(url: url)
+    req.httpMethod = (args?["method"] as? String) ?? "GET"
+    let timeoutMs = (args?["timeoutMs"] as? Int) ?? 8000
+    req.timeoutInterval = Double(timeoutMs) / 1000.0
+    req.allowsCellularAccess = false
+    if let headers = args?["headers"] as? [String: String] {
+      for (k, v) in headers {
+        req.setValue(v, forHTTPHeaderField: k)
+      }
+    }
+    if let bodyTyped = args?["body"] as? FlutterStandardTypedData {
+      req.httpBody = bodyTyped.data
+    }
+    let task = wifiOnlySession.dataTask(with: req) { data, response, error in
+      DispatchQueue.main.async {
+        if let err = error as NSError? {
+          result([
+            "ok": false,
+            "status": 0,
+            "code": err.code,
+            "error": err.localizedDescription,
+            "body": "",
+          ])
+          return
+        }
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let bodyStr = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        result([
+          "ok": code >= 200 && code < 300,
+          "status": code,
+          "error": "",
+          "body": bodyStr,
+        ])
+      }
+    }
+    task.resume()
   }
 }
 """
