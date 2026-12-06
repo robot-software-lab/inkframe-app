@@ -155,8 +155,43 @@ import UIKit
 import NetworkExtension
 
 @main
-@objc class AppDelegate: FlutterAppDelegate {
+@objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private let hotspotChannelName = "com.robotsoftwarelab.inkframe/hotspot"
+  private var hotspotRegistered = false
+
+  private func registerHotspotChannel(messenger: FlutterBinaryMessenger) {
+    guard !hotspotRegistered else { return }
+    hotspotRegistered = true
+    let channel = FlutterMethodChannel(
+      name: hotspotChannelName,
+      binaryMessenger: messenger
+    )
+    channel.setMethodCallHandler { [weak self] call, result in
+      switch call.method {
+      case "joinHotspot":
+        let args = call.arguments as? [String: Any]
+        let ssid = args?["ssid"] as? String ?? ""
+        let password = args?["password"] as? String
+        self?.joinHotspot(ssid: ssid, password: password, result: result)
+      case "leaveHotspot":
+        let args = call.arguments as? [String: Any]
+        let ssid = args?["ssid"] as? String ?? ""
+        if !ssid.isEmpty {
+          NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
+        }
+        result(nil)
+      case "openWifiSettings":
+        DispatchQueue.main.async {
+          if let url = URL(string: UIApplication.openSettingsURLString) {
+            UIApplication.shared.open(url, options: [:], completionHandler: nil)
+          }
+        }
+        result(nil)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+  }
 
   override func application(
     _ application: UIApplication,
@@ -164,37 +199,14 @@ import NetworkExtension
   ) -> Bool {
     GeneratedPluginRegistrant.register(with: self)
     if let controller = window?.rootViewController as? FlutterViewController {
-      let channel = FlutterMethodChannel(
-        name: hotspotChannelName,
-        binaryMessenger: controller.binaryMessenger
-      )
-      channel.setMethodCallHandler { [weak self] call, result in
-        switch call.method {
-        case "joinHotspot":
-          let args = call.arguments as? [String: Any]
-          let ssid = args?["ssid"] as? String ?? ""
-          let password = args?["password"] as? String
-          self?.joinHotspot(ssid: ssid, password: password, result: result)
-        case "leaveHotspot":
-          let args = call.arguments as? [String: Any]
-          let ssid = args?["ssid"] as? String ?? ""
-          if !ssid.isEmpty {
-            NEHotspotConfigurationManager.shared.removeConfiguration(forSSID: ssid)
-          }
-          result(nil)
-        case "openWifiSettings":
-          DispatchQueue.main.async {
-            if let url = URL(string: UIApplication.openSettingsURLString) {
-              UIApplication.shared.open(url, options: [:], completionHandler: nil)
-            }
-          }
-          result(nil)
-        default:
-          result(FlutterMethodNotImplemented)
-        }
-      }
+      registerHotspotChannel(messenger: controller.binaryMessenger)
     }
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
+    GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    registerHotspotChannel(messenger: engineBridge.applicationRegistrar.messenger())
   }
 
   private func joinHotspot(ssid: String, password: String?, result: @escaping FlutterResult) {
