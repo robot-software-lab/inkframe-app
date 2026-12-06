@@ -197,10 +197,6 @@ import NetworkExtension
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
-    GeneratedPluginRegistrant.register(with: self)
-    if let controller = window?.rootViewController as? FlutterViewController {
-      registerHotspotChannel(messenger: controller.binaryMessenger)
-    }
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 
@@ -449,6 +445,63 @@ def patch_ios():
             print("Patched", xp)
 
 
+def _resize_png(src: Path, dst: Path, size: int):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        from PIL import Image
+        im = Image.open(src).convert("RGB")
+        im.resize((size, size), Image.Resampling.LANCZOS).save(dst, "PNG", optimize=True)
+        return
+    except Exception:
+        pass
+    if sys.platform == "darwin":
+        subprocess.check_call(
+            ["sips", "-z", str(size), str(size), "-s", "format", "png", str(src), "--out", str(dst)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return
+    subprocess.check_call(["convert", str(src), "-resize", f"{size}x{size}!", "-alpha", "off", str(dst)])
+
+
+def patch_icons(platforms: str):
+    icon_src = ROOT / "assets/app_icon.png"
+    if not icon_src.exists():
+        print("No custom icon at", icon_src)
+        return
+    if "android" in platforms:
+        android_sizes = {
+            "mipmap-mdpi": 48,
+            "mipmap-hdpi": 72,
+            "mipmap-xhdpi": 96,
+            "mipmap-xxhdpi": 144,
+            "mipmap-xxxhdpi": 192,
+        }
+        for folder, sz in android_sizes.items():
+            dst = ROOT / "android/app/src/main/res" / folder / "ic_launcher.png"
+            _resize_png(icon_src, dst, sz)
+        print("Applied custom Android launcher icons from", icon_src)
+    if "ios" in platforms:
+        import json as _json
+        iconset = ROOT / "ios/Runner/Assets.xcassets/AppIcon.appiconset"
+        contents = iconset / "Contents.json"
+        if contents.exists():
+            data = _json.loads(contents.read_text(encoding="utf-8"))
+            count = 0
+            for item in data.get("images", []):
+                fname = item.get("filename")
+                size_str = item.get("size", "")
+                scale_str = item.get("scale", "1x")
+                if not fname or "x" not in size_str:
+                    continue
+                base_px = float(size_str.split("x")[0])
+                scale = float(scale_str.replace("x", ""))
+                px = int(round(base_px * scale))
+                _resize_png(icon_src, iconset / fname, px)
+                count += 1
+            print(f"Applied {count} custom iOS AppIcon sizes from {icon_src}")
+
+
 def main():
     platforms = sys.argv[1] if len(sys.argv) > 1 else "android,ios"
     run([
@@ -462,6 +515,7 @@ def main():
         patch_android()
     if "ios" in platforms:
         patch_ios()
+    patch_icons(platforms)
     stale_test = ROOT / "test/widget_test.dart"
     if stale_test.exists():
         stale_test.unlink()

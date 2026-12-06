@@ -342,7 +342,7 @@ jobs:
             --type ios \
             --apple-id 6843436514 \
             --bundle-id "${IOS_BUNDLE_ID}" \
-            --bundle-short-version-string "0.10.11" \
+            --bundle-short-version-string "0.10.12" \
             --bundle-version "${{ github.run_number }}" \
             --apiKey "$KEY_ID" --apiIssuer "$ISSUER" \
             --verbose
