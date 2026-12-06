@@ -1081,8 +1081,8 @@ class _AlbumTabState extends State<AlbumTab> {
 
   InkFrameAlbumHttp get _api => InkFrameAlbumHttp('192.168.4.1');
 
-  Future<bool> _ensureApReady(String reason) async {
-    if (await _api.isReachable()) return true;
+  Future<String> _ensureApReadyChannel(String reason, {bool allowBleFallback = false}) async {
+    if (await _api.isReachable()) return 'wifi';
     final ble = widget.ble;
     if (!ble.isConnected) {
       if (mounted) {
@@ -1091,27 +1091,30 @@ class _AlbumTabState extends State<AlbumTab> {
           _statusMsg = '请先连接相框后再管理相册';
         });
       }
-      return false;
+      return 'cancel';
     }
     if (mounted) {
       setState(() {
         _statusOk = false;
-        _statusMsg = '正在准备高速通道…';
+        _statusMsg = '正在准备 Wi-Fi 高速通道…';
       });
     }
     await ble.enterAPMode();
-    if (!mounted) return false;
+    if (!mounted) return 'cancel';
     final res = await showDialog<String>(
       context: context,
       barrierDismissible: false,
-      builder: (ctx) => _ApAutoConnectDialog(reason: reason, allowBleFallback: false),
+      builder: (ctx) => _ApAutoConnectDialog(reason: reason, allowBleFallback: allowBleFallback),
     );
     if (res != 'wifi') {
       ble.disableWiFi();
-      return false;
+      return (res == 'ble' && allowBleFallback) ? 'ble' : 'cancel';
     }
-    return true;
+    return 'wifi';
   }
+
+  Future<bool> _ensureApReady(String reason) async =>
+      (await _ensureApReadyChannel(reason)) == 'wifi';
 
   bool get _useBleAlbum => widget.ble.isConnected && widget.ble.status?.bleAlbum == true;
 
@@ -1216,7 +1219,19 @@ class _AlbumTabState extends State<AlbumTab> {
     final picked = await picker.pickMultiImage();
     if (picked.isEmpty) return;
 
-    if (_useBleAlbum) {
+    // 5s threshold rule: 2+ photos over BLE takes ~15s+ (>5s), so prefer Wi-Fi SoftAP (~1s/photo)
+    // with seamless fallback to pure-BLE if user chooses "仅用蓝牙".
+    bool useWifi = !_useBleAlbum;
+    if (picked.length >= 2 || !_useBleAlbum) {
+      final ch = await _ensureApReadyChannel(
+        '批量导入 ${picked.length} 张照片预计超过 5 秒，优先启用 Wi-Fi 高速通道',
+        allowBleFallback: _useBleAlbum,
+      );
+      if (ch == 'cancel') return;
+      useWifi = (ch == 'wifi');
+    }
+
+    if (!useWifi && _useBleAlbum) {
       setState(() {
         _loading = true;
         _statusOk = false;
@@ -1278,13 +1293,11 @@ class _AlbumTabState extends State<AlbumTab> {
       return;
     }
 
-    if (!await _ensureApReady('批量导入 ${picked.length} 张照片需要连接设备热点')) return;
-
     setState(() {
       _loading = true;
       _statusOk = false;
       _batchProgress = 0.02;
-      _statusMsg = '正在导入 ${picked.length} 张照片…';
+      _statusMsg = '正在通过 Wi-Fi 高速导入 ${picked.length} 张照片…';
     });
     try {
       for (var idx = 0; idx < picked.length; idx++) {
@@ -1292,7 +1305,7 @@ class _AlbumTabState extends State<AlbumTab> {
         if (mounted) {
           setState(() {
             _batchProgress = idx / picked.length;
-            _statusMsg = '正在导入第 ${idx + 1} / ${picked.length} 张…';
+            _statusMsg = '正在高速导入第 ${idx + 1} / ${picked.length} 张…';
           });
         }
         final bytes = await x.readAsBytes();
@@ -1303,34 +1316,35 @@ class _AlbumTabState extends State<AlbumTab> {
             fitMode: InkFrameFitMode.cover,
           ),
         );
-        await _api.saveAndDisplay(
+        await _api.saveSilent(
           name: x.name.split('.').first,
           passes: res.passes,
           speed: 1,
           onProgress: (m) {
-            if (mounted) setState(() => _statusMsg = '正在导入第 ${idx + 1} / ${picked.length} 张…');
+            if (mounted) setState(() => _statusMsg = '第 ${idx + 1}/${picked.length} 张：$m');
           },
         );
       }
-      final snap = await _api.list();
       await _api.turnOffWifi();
       if (widget.ble.isConnected) widget.ble.disableWiFi();
       await HotspotBridge.leaveHotspot('InkFrame-E6');
+      final snap = _useBleAlbum ? await widget.ble.albumListBle() : await _api.list();
       if (mounted) {
         setState(() {
           _snap = snap;
           _batchProgress = null;
           _statusOk = true;
-          _statusMsg = '全部导入完成';
+          _statusMsg = '已高速导入 ${picked.length} 张照片，短按相框按键即可随时翻看';
         });
       }
     } catch (e) {
       await HotspotBridge.leaveHotspot('InkFrame-E6');
+      if (widget.ble.isConnected) widget.ble.disableWiFi();
       if (mounted) {
         setState(() {
           _batchProgress = null;
           _statusOk = false;
-          _statusMsg = '导入中断，请重试';
+          _statusMsg = 'Wi-Fi 导入中断，请重试或选择仅用蓝牙';
         });
       }
     } finally {

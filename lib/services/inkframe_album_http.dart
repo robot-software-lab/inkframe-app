@@ -226,4 +226,58 @@ class InkFrameAlbumHttp {
     await _postEmpty('/api/album/save_commit');
     onProgress?.call('已存入设备相册');
   }
+
+  /// Silent high-speed Wi-Fi album import without flashing the E-Ink screen
+  /// (uses /api/album/save_pass on fw-v0.10.14+, ~1s per 2-pass photo).
+  Future<void> saveSilent({
+    required String name,
+    required List<Uint8List> passes,
+    int speed = 1,
+    void Function(String status)? onProgress,
+  }) async {
+    final safeName = name.replaceAll(RegExp(r'[^a-zA-Z0-9_\-\u4e00-\u9fa5]'), '_');
+    final finalName = safeName.isEmpty
+        ? 'Photo'
+        : safeName.substring(0, safeName.length.clamp(0, 24));
+
+    onProgress?.call('Wi-Fi 极速写入相册…');
+    final beg = await _postEmpty('/api/album/save_begin', {
+      'name': finalName,
+      'passes': '${passes.length}',
+      'speed': '$speed',
+      'direct': '1',
+    });
+    if (beg['ok'] != true) {
+      throw Exception('设备相册写入失败，请检查存储空间');
+    }
+
+    for (var i = 0; i < passes.length; i++) {
+      onProgress?.call('Wi-Fi 极速传输 (${i + 1}/${passes.length})…');
+      final passData = passes[i];
+      final wirePass = _wirePass(i, passes.length);
+      final c = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+      try {
+        final req = await c.postUrl(_uri('/api/album/save_pass', {'pass': '$wirePass'}));
+        req.contentLength = passData.length;
+        req.headers.set('Content-Type', 'application/octet-stream');
+        req.add(passData);
+        final resp = await req.close();
+        final body = await resp.transform(utf8.decoder).join();
+        if (resp.statusCode >= 300) {
+          throw Exception('HTTP ${resp.statusCode}: $body');
+        }
+        final j = jsonDecode(body) as Map<String, dynamic>;
+        if (j['ok'] != true) {
+          throw Exception('写入 Pass $wirePass 失败');
+        }
+      } finally {
+        c.close();
+      }
+    }
+    final fin = await _postEmpty('/api/album/save_commit');
+    if (fin['ok'] != true) {
+      throw Exception('提交相册条目失败');
+    }
+    onProgress?.call('已存入设备相册');
+  }
 }
