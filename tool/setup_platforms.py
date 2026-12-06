@@ -342,6 +342,10 @@ def patch_ios():
 \t<string>用于通过蓝牙连接你的墨兜相框</string>
 \t<key>NSPhotoLibraryUsageDescription</key>
 \t<string>用于从相册选择照片并发送到你的墨兜相框</string>
+\t<key>NSCameraUsageDescription</key>
+\t<string>用于直接拍摄照片并发送到你的墨兜相框</string>
+\t<key>NSLocationWhenInUseUsageDescription</key>
+\t<string>用于在传输照片时获取当前连接的设备热点信息</string>
 \t<key>NSLocalNetworkUsageDescription</key>
 \t<string>用于通过局域网或设备热点高速传输图片与固件</string>
 \t<key>NSAppTransportSecurity</key>
