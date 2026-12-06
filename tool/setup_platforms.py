@@ -10,6 +10,7 @@ Safe to run locally or in GitHub Actions (idempotent).
 """
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -461,7 +462,12 @@ def _resize_png(src: Path, dst: Path, size: int):
             stderr=subprocess.DEVNULL,
         )
         return
-    subprocess.check_call(["convert", str(src), "-resize", f"{size}x{size}!", "-alpha", "off", str(dst)])
+    for cmd in (["magick", str(src), "-resize", f"{size}x{size}!", "-alpha", "off", str(dst)],
+                ["convert", str(src), "-resize", f"{size}x{size}!", "-alpha", "off", str(dst)]):
+        if shutil.which(cmd[0]):
+            subprocess.check_call(cmd)
+            return
+    shutil.copy2(src, dst)
 
 
 def patch_icons(platforms: str):
@@ -479,7 +485,12 @@ def patch_icons(platforms: str):
         }
         for folder, sz in android_sizes.items():
             dst = ROOT / "android/app/src/main/res" / folder / "ic_launcher.png"
-            _resize_png(icon_src, dst, sz)
+            prebaked = ROOT / "assets/android_icons" / folder / "ic_launcher.png"
+            if prebaked.exists():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(prebaked, dst)
+            else:
+                _resize_png(icon_src, dst, sz)
         print("Applied custom Android launcher icons from", icon_src)
     if "ios" in platforms:
         import json as _json
