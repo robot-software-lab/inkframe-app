@@ -717,7 +717,6 @@ IOS_HOTSPOT_ENTITLEMENTS = """<?xml version="1.0" encoding="UTF-8"?>
 \t<true/>
 \t<key>com.apple.developer.nfc.readersession.formats</key>
 \t<array>
-\t\t<string>NDEF</string>
 \t\t<string>TAG</string>
 \t</array>
 </dict>

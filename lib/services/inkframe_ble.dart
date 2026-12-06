@@ -159,7 +159,9 @@ class InkFrameBleClient extends ChangeNotifier {
   bool _abortRequested = false;
 
   bool hardwareVerified = false;
+  // ignore: unused_field
   Uint8List? _authNonce;
+  // ignore: unused_field
   Uint8List? _authMacAscii;
 
   bool get isConnected => connPhase == BleConnPhase.ready;
